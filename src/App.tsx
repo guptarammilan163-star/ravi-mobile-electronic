@@ -1,0 +1,678 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { AdminPanelModal } from './components/AdminPanelModal.tsx';
+import { BottomNav, type NavTab } from './components/BottomNav.tsx';
+import {
+  CartCheckoutDrawer,
+  type CartItem,
+} from './components/CartCheckoutDrawer.tsx';
+import { CategoryView, type CategoryFilter } from './components/CategoryView.tsx';
+import { FloatingAssistWidget } from './components/FloatingAssistWidget.tsx';
+import { Header } from './components/Header.tsx';
+import { HomeView } from './components/HomeView.tsx';
+import { LoyaltyCardView } from './components/LoyaltyCardView.tsx';
+import { MobileFinanceModal } from './components/MobileFinanceModal.tsx';
+import { OfferTicker } from './components/OfferTicker.tsx';
+import { OrdersView } from './components/OrdersView.tsx';
+import { PoliciesModal } from './components/PoliciesModal.tsx';
+import { ProductDetailModal } from './components/ProductDetailModal.tsx';
+import { ProfileDrawer } from './components/ProfileDrawer.tsx';
+import { QrScannerView } from './components/QrScannerView.tsx';
+import { WishlistDrawer } from './components/WishlistDrawer.tsx';
+import type { AppLanguage } from './lib/i18n.ts';
+import { playOrderAlertChime } from './lib/sound.ts';
+import { getBrowserSupabase } from './lib/supabase-client.ts';
+import { mapOrderRow } from './lib/supabase-mappers.ts';
+import {
+  DEFAULT_CATEGORY_TAXONOMY,
+  type CategoryTaxonomy,
+  type Customer,
+  type Order,
+  type Product,
+  type ServicePincode,
+  type StoreSettings,
+} from './types.ts';
+
+const DEFAULT_SETTINGS: StoreSettings = {
+  offerTickerText:
+    '🎉 Offer: QR Card se kharidari par payein 5% se 25% tak ki chhoot! | Pondi Kala & Beohari me Fast Delivery | 0% मोबाइल फाइनेंस सुविधा उपलब्ध है',
+  offerTickerEnabled: true,
+  logoUrl: '',
+};
+
+export default function App() {
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('rme_dark_mode') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const [language, setLanguage] = useState<AppLanguage>(() => {
+    try {
+      const saved = localStorage.getItem('rme_language');
+      if (saved === 'hi' || saved === 'en' || saved === 'hinglish') {
+        return saved;
+      }
+      return 'en';
+    } catch {
+      return 'en';
+    }
+  });
+
+  const [activeTab, setActiveTab] = useState<NavTab>('home');
+  const [selectedCategory, setSelectedCategory] =
+    useState<CategoryFilter>('All');
+
+  const [settings, setSettings] = useState<StoreSettings>(DEFAULT_SETTINGS);
+  const [categoryTaxonomy, setCategoryTaxonomy] = useState<CategoryTaxonomy[]>(
+    DEFAULT_CATEGORY_TAXONOMY,
+  );
+  const [products, setProducts] = useState<Product[]>([]);
+  const [pincodes, setPincodes] = useState<ServicePincode[]>([]);
+  const [customerOrders, setCustomerOrders] = useState<Order[]>([]);
+  const [adminOrders, setAdminOrders] = useState<Order[]>([]);
+
+  const [customer, setCustomer] = useState<Customer | null>(() => {
+    try {
+      const saved = localStorage.getItem('rme_customer');
+      return saved ? (JSON.parse(saved) as Customer) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const [wishlistIds, setWishlistIds] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem('rme_wishlist');
+      return saved ? (JSON.parse(saved) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [cart, setCart] = useState<CartItem[]>(() => {
+    try {
+      const saved = localStorage.getItem('rme_cart');
+      return saved ? (JSON.parse(saved) as CartItem[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [appliedQrCode, setAppliedQrCode] = useState('');
+  const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const [financeModalOpen, setFinanceModalOpen] = useState(false);
+  const [financeModalProduct, setFinanceModalProduct] =
+    useState<Product | null>(null);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [wishlistOpen, setWishlistOpen] = useState(false);
+  const [cartOpen, setCartOpen] = useState(false);
+  const [policiesOpen, setPoliciesOpen] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [latestAlertOrder, setLatestAlertOrder] = useState<Order | null>(null);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    try {
+      localStorage.setItem('rme_dark_mode', String(darkMode));
+    } catch {
+      // Ignore
+    }
+  }, [darkMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('rme_language', language);
+    } catch {
+      // Ignore
+    }
+  }, [language]);
+
+  useEffect(() => {
+    try {
+      if (customer) {
+        localStorage.setItem('rme_customer', JSON.stringify(customer));
+      } else {
+        localStorage.removeItem('rme_customer');
+      }
+    } catch {
+      // Ignore
+    }
+  }, [customer]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('rme_wishlist', JSON.stringify(wishlistIds));
+    } catch {
+      // Ignore
+    }
+  }, [wishlistIds]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('rme_cart', JSON.stringify(cart));
+    } catch {
+      // Ignore
+    }
+  }, [cart]);
+
+  const fetchCustomerOrders = useCallback(async (mobile?: string) => {
+    const query = mobile ? `?mobile=${encodeURIComponent(mobile)}` : '';
+    const res = await fetch(`/api/orders${query}`);
+    if (res.ok) {
+      const data = await res.json();
+      setCustomerOrders(data.orders || []);
+    }
+  }, []);
+
+  const fetchCatalogAndData = useCallback(async () => {
+    const [settingsRes, prodRes, pinRes] = await Promise.all([
+      fetch('/api/settings'),
+      fetch('/api/products'),
+      fetch('/api/pincodes'),
+    ]);
+    if (settingsRes.ok) {
+      const sData = await settingsRes.json();
+      if (sData.settings) setSettings(sData.settings);
+      if (Array.isArray(sData.categoryTaxonomy)) {
+        setCategoryTaxonomy(sData.categoryTaxonomy);
+      }
+    }
+    if (prodRes.ok) {
+      const prodData = await prodRes.json();
+      setProducts(prodData.products || []);
+    }
+    if (pinRes.ok) {
+      const pinData = await pinRes.json();
+      setPincodes(pinData.pincodes || []);
+    }
+    if (adminToken) {
+      const ordRes = await fetch('/api/admin/orders', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (ordRes.ok) {
+        const ordData = await ordRes.json();
+        setAdminOrders(ordData.orders || []);
+      }
+    }
+  }, [adminToken]);
+
+  useEffect(() => {
+    void fetchCatalogAndData();
+  }, [fetchCatalogAndData]);
+
+  // Refresh saved customer card live from Supabase on initial load
+  useEffect(() => {
+    const identifier = customer?.mobile || customer?.qrId;
+    if (!identifier) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/customers/by-qr/${encodeURIComponent(identifier)}`,
+        );
+        if (cancelled) return;
+        if (res.ok) {
+          const data = await res.json();
+          if (data.customer) setCustomer(data.customer as Customer);
+        } else if (res.status === 404) {
+          setCustomer(null);
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // Only run when identity key changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [customer?.id]);
+
+  useEffect(() => {
+    if (customer?.mobile) {
+      void fetchCustomerOrders(customer.mobile);
+    } else {
+      void fetchCustomerOrders();
+    }
+  }, [customer?.mobile, fetchCustomerOrders]);
+
+  // Real-time Server-Sent Events
+  useEffect(() => {
+    const es = new EventSource('/api/events');
+
+    es.addEventListener('product:created', (evt) => {
+      const newProd = JSON.parse((evt as MessageEvent).data) as Product;
+      setProducts((prev) =>
+        prev.some((p) => p.id === newProd.id) ? prev : [newProd, ...prev],
+      );
+    });
+
+    es.addEventListener('product:updated', (evt) => {
+      const updated = JSON.parse((evt as MessageEvent).data) as Product;
+      setProducts((prev) =>
+        prev.map((p) => (p.id === updated.id ? updated : p)),
+      );
+    });
+
+    es.addEventListener('product:deleted', (evt) => {
+      const { id } = JSON.parse((evt as MessageEvent).data) as { id: string };
+      setProducts((prev) => prev.filter((p) => p.id !== id));
+    });
+
+    es.addEventListener('settings:updated', (evt) => {
+      const nextSettings = JSON.parse(
+        (evt as MessageEvent).data,
+      ) as StoreSettings;
+      setSettings(nextSettings);
+    });
+
+    es.addEventListener('taxonomy:updated', (evt) => {
+      const nextTaxonomy = JSON.parse(
+        (evt as MessageEvent).data,
+      ) as CategoryTaxonomy[];
+      setCategoryTaxonomy(nextTaxonomy);
+    });
+
+    es.addEventListener('order:created', (evt) => {
+      const newOrd = JSON.parse((evt as MessageEvent).data) as Order;
+      setAdminOrders((prev) =>
+        prev.some((o) => o.id === newOrd.id) ? prev : [newOrd, ...prev],
+      );
+      setCustomerOrders((prev) =>
+        prev.some((o) => o.id === newOrd.id) ? prev : [newOrd, ...prev],
+      );
+      if (adminToken) {
+        setLatestAlertOrder(newOrd);
+        playOrderAlertChime();
+      }
+    });
+
+    es.addEventListener('order:updated', (evt) => {
+      const updated = JSON.parse((evt as MessageEvent).data) as Order;
+      setAdminOrders((prev) =>
+        prev.map((o) => (o.id === updated.id ? updated : o)),
+      );
+      setCustomerOrders((prev) =>
+        prev.map((o) => (o.id === updated.id ? updated : o)),
+      );
+    });
+
+    es.addEventListener('customer:updated', (evt) => {
+      const updatedCust = JSON.parse((evt as MessageEvent).data) as Customer;
+      setCustomer((prev) =>
+        prev && prev.id === updatedCust.id ? updatedCust : prev,
+      );
+    });
+
+    es.addEventListener('pincodes:updated', (evt) => {
+      const nextPincodes = JSON.parse(
+        (evt as MessageEvent).data,
+      ) as ServicePincode[];
+      setPincodes(nextPincodes);
+    });
+
+    return () => {
+      es.close();
+    };
+  }, [adminToken]);
+
+  // Supabase Realtime postgres_changes sync across devices
+  useEffect(() => {
+    const sb = getBrowserSupabase();
+    if (!sb) return;
+
+    const channel = sb
+      .channel('rme-live-sync')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'products' },
+        () => {
+          void fetchCatalogAndData();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'service_pincodes' },
+        () => {
+          void fetchCatalogAndData();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'store_settings' },
+        () => {
+          void fetchCatalogAndData();
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'customers' },
+        (payload) => {
+          const row = payload.new as Record<string, unknown> | undefined;
+          if (!row?.id || !customer || String(row.id) !== customer.id) return;
+          const identifier = customer.mobile || customer.qrId;
+          void fetch(`/api/customers/by-qr/${encodeURIComponent(identifier)}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d) => {
+              if (d?.customer) setCustomer(d.customer as Customer);
+            })
+            .catch(() => {});
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'orders' },
+        (payload) => {
+          if (!payload.new) return;
+          const newOrd = mapOrderRow(payload.new as Record<string, unknown>);
+          setAdminOrders((prev) =>
+            prev.some((o) => o.id === newOrd.id) ? prev : [newOrd, ...prev],
+          );
+          if (!customer?.mobile || newOrd.mobile === customer.mobile) {
+            setCustomerOrders((prev) =>
+              prev.some((o) => o.id === newOrd.id) ? prev : [newOrd, ...prev],
+            );
+          }
+          if (adminToken) {
+            setLatestAlertOrder((prev) => {
+              if (prev?.id !== newOrd.id) {
+                playOrderAlertChime();
+              }
+              return newOrd;
+            });
+          }
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'orders' },
+        (payload) => {
+          if (!payload.new) return;
+          const updated = mapOrderRow(payload.new as Record<string, unknown>);
+          setAdminOrders((prev) =>
+            prev.map((o) => (o.id === updated.id ? updated : o)),
+          );
+          setCustomerOrders((prev) =>
+            prev.map((o) => (o.id === updated.id ? updated : o)),
+          );
+        },
+      )
+      .subscribe();
+
+    return () => {
+      void sb.removeChannel(channel);
+    };
+  }, [adminToken, customer, fetchCatalogAndData]);
+
+  const cartQuantities = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const item of cart) {
+      map[item.product.id] = item.quantity;
+    }
+    return map;
+  }, [cart]);
+
+  const cartTotalCount = useMemo(
+    () => cart.reduce((s, i) => s + i.quantity, 0),
+    [cart],
+  );
+
+  const wishlistProducts = useMemo(
+    () => products.filter((p) => wishlistIds.includes(p.id)),
+    [products, wishlistIds],
+  );
+
+  const handleToggleWishlist = (productId: string) => {
+    setWishlistIds((prev) =>
+      prev.includes(productId)
+        ? prev.filter((id) => id !== productId)
+        : [...prev, productId],
+    );
+  };
+
+  const handleAddToCart = (product: Product) => {
+    setCart((prev) => {
+      const existing = prev.find((i) => i.product.id === product.id);
+      if (existing) {
+        return prev.map((i) =>
+          i.product.id === product.id
+            ? { ...i, quantity: Math.min(20, i.quantity + 1) }
+            : i,
+        );
+      }
+      return [...prev, { product, quantity: 1 }];
+    });
+  };
+
+  const handleUpdateQty = (productId: string, delta: number) => {
+    setCart((prev) =>
+      prev
+        .map((i) =>
+          i.product.id === productId
+            ? { ...i, quantity: i.quantity + delta }
+            : i,
+        )
+        .filter((i) => i.quantity > 0),
+    );
+  };
+
+  const handleRemoveCartItem = (productId: string) => {
+    setCart((prev) => prev.filter((i) => i.product.id !== productId));
+  };
+
+  const handleBrowseCategory = (cat: CategoryFilter) => {
+    setSelectedCategory(cat);
+    setActiveTab('category');
+  };
+
+  const handleOpenFinanceModal = (product: Product | null) => {
+    setFinanceModalProduct(product);
+    setFinanceModalOpen(true);
+  };
+
+  const handleOrderPlaced = (order: Order, updatedCustomer?: Customer) => {
+    setCart([]);
+    setCartOpen(false);
+    if (updatedCustomer) {
+      setCustomer(updatedCustomer);
+    }
+    setCustomerOrders((prev) =>
+      prev.some((o) => o.id === order.id) ? prev : [order, ...prev],
+    );
+    setActiveTab('my-order');
+  };
+
+  const activeOrderCount = customerOrders.filter(
+    (o) => o.status !== 'Delivered',
+  ).length;
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
+      <Header
+        darkMode={darkMode}
+        logoUrl={settings.logoUrl}
+        onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+        wishlistCount={wishlistProducts.length}
+        cartCount={cartTotalCount}
+        onOpenProfile={() => setProfileOpen(true)}
+        onOpenWishlist={() => setWishlistOpen(true)}
+        onOpenCart={() => setCartOpen(true)}
+        onLogoClick={() => setActiveTab('home')}
+      />
+
+      <OfferTicker
+        text={settings.offerTickerText}
+        enabled={settings.offerTickerEnabled}
+        scheduleStart={settings.offerScheduleStart}
+        scheduleEnd={settings.offerScheduleEnd}
+      />
+
+      <main>
+        {activeTab === 'home' && (
+          <HomeView
+            products={products}
+            customer={customer}
+            language={language}
+            heroBannerUrl={settings.heroBannerUrl}
+            repairBanner={settings.repairBanner}
+            wishlistIds={wishlistIds}
+            cartQuantities={cartQuantities}
+            onToggleWishlist={handleToggleWishlist}
+            onAddToCart={handleAddToCart}
+            onSelectProduct={setSelectedProduct}
+            onBrowseCategory={handleBrowseCategory}
+            onOpenCard={() => setActiveTab('my-card')}
+            onOpenPolicies={() => setPoliciesOpen(true)}
+            onOpenFinanceModal={handleOpenFinanceModal}
+          />
+        )}
+
+        {activeTab === 'category' && (
+          <CategoryView
+            products={products}
+            categoryTaxonomy={categoryTaxonomy}
+            selectedCategory={selectedCategory}
+            language={language}
+            onSelectCategory={setSelectedCategory}
+            wishlistIds={wishlistIds}
+            cartQuantities={cartQuantities}
+            onToggleWishlist={handleToggleWishlist}
+            onAddToCart={handleAddToCart}
+            onSelectProduct={setSelectedProduct}
+            onCheckEmi={(prod) => handleOpenFinanceModal(prod)}
+          />
+        )}
+
+        {activeTab === 'qr-scan' && (
+          <QrScannerView
+            products={products}
+            onApplyCustomerQr={(scannedCust) => {
+              setAppliedQrCode(scannedCust.qrId);
+              if (!customer) setCustomer(scannedCust);
+              setCartOpen(true);
+            }}
+            onOpenProduct={(prod) => setSelectedProduct(prod)}
+          />
+        )}
+
+        {activeTab === 'my-card' && (
+          <LoyaltyCardView
+            customer={customer}
+            language={language}
+            logoUrl={settings.logoUrl}
+            settings={settings}
+            loyaltyTiers={settings.loyaltyTiers}
+            onLoginSuccess={(c) => setCustomer(c)}
+          />
+        )}
+
+        {activeTab === 'my-order' && (
+          <OrdersView
+            orders={customerOrders}
+            customer={customer}
+            language={language}
+            logoUrl={settings.logoUrl}
+            onLookupByMobile={(mob) => void fetchCustomerOrders(mob)}
+          />
+        )}
+      </main>
+
+      {!adminOpen && !cartOpen && <FloatingAssistWidget language={language} />}
+
+      <BottomNav
+        activeTab={activeTab}
+        language={language}
+        onChangeTab={setActiveTab}
+        activeOrderCount={activeOrderCount}
+      />
+
+      <ProductDetailModal
+        product={selectedProduct}
+        isWishlisted={
+          selectedProduct ? wishlistIds.includes(selectedProduct.id) : false
+        }
+        onClose={() => setSelectedProduct(null)}
+        onToggleWishlist={handleToggleWishlist}
+        onAddToCart={handleAddToCart}
+        onCheckEmi={(prod) => handleOpenFinanceModal(prod)}
+      />
+
+      <MobileFinanceModal
+        open={financeModalOpen}
+        product={financeModalProduct}
+        onClose={() => setFinanceModalOpen(false)}
+      />
+
+      <CartCheckoutDrawer
+        open={cartOpen}
+        items={cart}
+        customer={customer}
+        appliedQrCode={appliedQrCode}
+        onClose={() => setCartOpen(false)}
+        onUpdateQty={handleUpdateQty}
+        onRemoveItem={handleRemoveCartItem}
+        onOrderPlaced={handleOrderPlaced}
+      />
+
+      <WishlistDrawer
+        open={wishlistOpen}
+        products={wishlistProducts}
+        onClose={() => setWishlistOpen(false)}
+        onRemove={handleToggleWishlist}
+        onAddToCart={handleAddToCart}
+      />
+
+      <ProfileDrawer
+        open={profileOpen}
+        customer={customer}
+        language={language}
+        onChangeLanguage={setLanguage}
+        logoUrl={settings.logoUrl}
+        settings={settings}
+        isAdminLoggedIn={Boolean(adminToken)}
+        onClose={() => setProfileOpen(false)}
+        onLoginCustomer={(c) => setCustomer(c)}
+        onLogoutCustomer={() => setCustomer(null)}
+        onOpenPolicies={() => setPoliciesOpen(true)}
+        onOpenAdminPanel={() => setAdminOpen(true)}
+      />
+
+      <PoliciesModal
+        open={policiesOpen}
+        language={language}
+        onClose={() => setPoliciesOpen(false)}
+      />
+
+      <AdminPanelModal
+        open={adminOpen}
+        adminToken={adminToken}
+        products={products}
+        pincodes={pincodes}
+        orders={adminOrders}
+        categoryTaxonomy={categoryTaxonomy}
+        settings={settings}
+        latestAlertOrder={latestAlertOrder}
+        onDismissAlert={() => setLatestAlertOrder(null)}
+        onAuthSuccess={(token) => {
+          setAdminToken(token);
+        }}
+        onLogout={() => {
+          setAdminToken(null);
+          setLatestAlertOrder(null);
+        }}
+        onClose={() => setAdminOpen(false)}
+        onRefreshData={fetchCatalogAndData}
+        onSettingsUpdated={(next) => setSettings(next)}
+        onTaxonomyUpdated={(next) => setCategoryTaxonomy(next)}
+      />
+    </div>
+  );
+}

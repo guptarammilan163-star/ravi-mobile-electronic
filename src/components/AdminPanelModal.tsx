@@ -1,0 +1,2833 @@
+import React, { useEffect, useRef, useState } from 'react';
+import jsQR from 'jsqr';
+import {
+  AlertTriangle,
+  Award,
+  Ban,
+  BarChart3,
+  BellRing,
+  CalendarClock,
+  Camera,
+  CheckCircle2,
+  CreditCard,
+  FileText,
+  FolderPlus,
+  Gift,
+  ImagePlus,
+  KeyRound,
+  Layers,
+  Lock,
+  LogOut,
+  MapPin,
+  Megaphone,
+  Package,
+  Pencil,
+  PhoneCall,
+  Pin,
+  Plus,
+  Printer,
+  QrCode,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Truck,
+  Upload,
+  UserPlus,
+  Wallet,
+  Wrench,
+  X,
+} from 'lucide-react';
+import {
+  DEFAULT_LOYALTY_TIERS,
+  ORDER_STATUS_STEPS,
+  getCategoryAttributeFields,
+  type CategoryTaxonomy,
+  type Customer,
+  type LoyaltyTierConfig,
+  type MainCategory,
+  type Order,
+  type OrderStatus,
+  type Product,
+  type ServicePincode,
+  type StoreSettings,
+} from '../types.ts';
+import { AdminRepairControlCard } from './AdminRepairControlCard.tsx';
+import { InvoiceModal } from './InvoiceModal.tsx';
+import { ProductVisual } from './ProductVisual.tsx';
+import { StoreLogo } from './StoreLogo.tsx';
+
+interface AdminPanelModalProps {
+  open: boolean;
+  adminToken: string | null;
+  products: Product[];
+  pincodes: ServicePincode[];
+  orders: Order[];
+  categoryTaxonomy: CategoryTaxonomy[];
+  settings: StoreSettings;
+  latestAlertOrder: Order | null;
+  onDismissAlert: () => void;
+  onAuthSuccess: (token: string) => void;
+  onLogout: () => void;
+  onClose: () => void;
+  onRefreshData: () => Promise<void>;
+  onSettingsUpdated: (settings: StoreSettings) => void;
+  onTaxonomyUpdated: (taxonomy: CategoryTaxonomy[]) => void;
+}
+
+type AdminTab =
+  | 'overview'
+  | 'card'
+  | 'order-delivery'
+  | 'category-campaign'
+  | 'ai-product';
+type AnalyticsRange = '7D' | '30D' | '6M' | '1Y';
+
+interface AnalyticsData {
+  range: AnalyticsRange;
+  totalRevenue: number;
+  ordersCount: number;
+  qrDiscountsGiven: number;
+  totalProducts: number;
+  activePincodes: number;
+  loyaltyUsersCount: number;
+  activeQrCardsCount?: number;
+  series: { label: string; revenue: number; count: number }[];
+}
+
+export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
+  open,
+  adminToken,
+  products,
+  pincodes,
+  orders,
+  categoryTaxonomy,
+  settings,
+  latestAlertOrder,
+  onDismissAlert,
+  onAuthSuccess,
+  onLogout,
+  onClose,
+  onRefreshData,
+  onSettingsUpdated,
+  onTaxonomyUpdated,
+}) => {
+  const [pin, setPin] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+
+  // --- TAB 1: Overview ---
+  const [analyticsRange, setAnalyticsRange] = useState<AnalyticsRange>('30D');
+  const [analytics, setAnalytics] = useState<AnalyticsData | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [logoPreview, setLogoPreview] = useState(settings.logoUrl);
+  const [settingsMsg, setSettingsMsg] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [newAdminPin, setNewAdminPin] = useState('');
+
+  // --- TAB 2: Card & Wallet Controller ---
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [cardSearch, setCardSearch] = useState('');
+  const [selectedCard, setSelectedCard] = useState<Customer | null>(null);
+  const [cardMsg, setCardMsg] = useState('');
+  const [walletInput, setWalletInput] = useState('100');
+  const [pointsInput, setPointsInput] = useState('50');
+  const [manualTierPct, setManualTierPct] = useState('10');
+  const [offlineAmount, setOfflineAmount] = useState('');
+  const [offlinePct, setOfflinePct] = useState('10');
+  const [offlineItemTitle, setOfflineItemTitle] = useState('');
+  const [offlineResult, setOfflineResult] = useState('');
+  const [lastOfflineOrder, setLastOfflineOrder] = useState<Order | null>(null);
+  const [cardCameraActive, setCardCameraActive] = useState(false);
+  const cardVideoRef = useRef<HTMLVideoElement | null>(null);
+  const cardCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const [showNewCardForm, setShowNewCardForm] = useState(false);
+  const [newCustName, setNewCustName] = useState('');
+  const [newCustMobile, setNewCustMobile] = useState('');
+  const [newCustWallet, setNewCustWallet] = useState('0');
+  const [newCustTier, setNewCustTier] = useState('5');
+
+  // --- TAB 3: Order & Delivery & Bill Invoice ---
+  const [orderRiskFilter, setOrderRiskFilter] = useState<'all' | 'high-risk'>(
+    'all',
+  );
+  const [scanningOrderId, setScanningOrderId] = useState<string | null>(null);
+  const [invoiceOrder, setInvoiceOrder] = useState<Order | null>(null);
+  const [invoiceEditMode, setInvoiceEditMode] = useState(false);
+  const [invoiceAutoPrint, setInvoiceAutoPrint] = useState(false);
+  const [newPin, setNewPin] = useState('');
+  const [newVillage, setNewVillage] = useState('');
+  const [newDistrict, setNewDistrict] = useState<'Shahdol' | 'Umaria'>(
+    'Shahdol',
+  );
+  const [newDeliveryCharge, setNewDeliveryCharge] = useState('0');
+  const [pinMsg, setPinMsg] = useState('');
+
+  // --- TAB 4: Category & Campaign ---
+  const [tickerText, setTickerText] = useState(settings.offerTickerText);
+  const [tickerEnabled, setTickerEnabled] = useState(settings.offerTickerEnabled);
+  const [offerStart, setOfferStart] = useState(settings.offerScheduleStart || '');
+  const [offerEnd, setOfferEnd] = useState(settings.offerScheduleEnd || '');
+  const [heroBannerPreview, setHeroBannerPreview] = useState(
+    settings.heroBannerUrl || '',
+  );
+  const [referralType, setReferralType] = useState<'points' | 'wallet'>(
+    settings.referralRewardType === 'wallet' ? 'wallet' : 'points',
+  );
+  const [referralReferrer, setReferralReferrer] = useState(
+    String(settings.referralRewardReferrer ?? 100),
+  );
+  const [referralFriend, setReferralFriend] = useState(
+    String(settings.referralRewardFriend ?? 50),
+  );
+  const [loyaltyTiers, setLoyaltyTiers] = useState<LoyaltyTierConfig[]>(
+    settings.loyaltyTiers && settings.loyaltyTiers.length > 0
+      ? settings.loyaltyTiers
+      : DEFAULT_LOYALTY_TIERS,
+  );
+  const [campaignMsg, setCampaignMsg] = useState('');
+  const [newSubCategoryDept, setNewSubCategoryDept] =
+    useState<MainCategory>('Fashion');
+  const [newSubCategoryName, setNewSubCategoryName] = useState('');
+  const [categoryMsg, setCategoryMsg] = useState('');
+
+  // --- TAB 5: Add / Edit Product with AI ---
+  const [editingProductId, setEditingProductId] = useState<string | null>(null);
+  const [imagePreview, setImagePreview] = useState('');
+  const [analyzing, setAnalyzing] = useState(false);
+  const [title, setTitle] = useState('');
+  const [category, setCategory] = useState<MainCategory>('Mobiles');
+  const [subcategory, setSubcategory] = useState('Android');
+  const [description, setDescription] = useState('');
+  const [specsText, setSpecsText] = useState('');
+  const [attributes, setAttributes] = useState<Record<string, string>>({});
+  const [mrp, setMrp] = useState('');
+  const [price, setPrice] = useState('');
+  const [qrDiscountPercent, setQrDiscountPercent] = useState('10');
+  const [inStock, setInStock] = useState(true);
+  const [isFeatured, setIsFeatured] = useState(true);
+  const [featuredPriority, setFeaturedPriority] = useState('1');
+  const [savingProduct, setSavingProduct] = useState(false);
+  const [productMsg, setProductMsg] = useState('');
+
+  useEffect(() => {
+    setTickerText(settings.offerTickerText);
+    setTickerEnabled(settings.offerTickerEnabled);
+    setOfferStart(settings.offerScheduleStart || '');
+    setOfferEnd(settings.offerScheduleEnd || '');
+    setLogoPreview(settings.logoUrl);
+    setHeroBannerPreview(settings.heroBannerUrl || '');
+    setReferralType(
+      settings.referralRewardType === 'wallet' ? 'wallet' : 'points',
+    );
+    setReferralReferrer(String(settings.referralRewardReferrer ?? 100));
+    setReferralFriend(String(settings.referralRewardFriend ?? 50));
+    if (settings.loyaltyTiers && settings.loyaltyTiers.length > 0) {
+      setLoyaltyTiers(settings.loyaltyTiers);
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    const subs =
+      categoryTaxonomy.find((c) => c.category === category)?.subcategories ?? [];
+    if (subs.length > 0 && !subs.includes(subcategory)) {
+      setSubcategory(subs[0]);
+    }
+  }, [category, categoryTaxonomy, subcategory]);
+
+  const fetchAnalytics = async (range: AnalyticsRange, token: string) => {
+    setAnalyticsLoading(true);
+    try {
+      const res = await fetch(`/api/admin/analytics?range=${range}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as AnalyticsData;
+        setAnalytics(data);
+      }
+    } finally {
+      setAnalyticsLoading(false);
+    }
+  };
+
+  const fetchCustomers = async (query: string, token: string) => {
+    const res = await fetch(
+      `/api/admin/customers?q=${encodeURIComponent(query)}`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      },
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const list = (data.customers || []) as Customer[];
+      setCustomers(list);
+      if (selectedCard) {
+        const refreshed = list.find((c) => c.id === selectedCard.id);
+        if (refreshed) {
+          setSelectedCard(refreshed);
+          setManualTierPct(String(refreshed.tierPercent || 5));
+          setOfflinePct(String(refreshed.tierPercent || 5));
+        }
+      } else if (list.length > 0 && !query) {
+        setSelectedCard(list[0]);
+        setManualTierPct(String(list[0].tierPercent || 5));
+        setOfflinePct(String(list[0].tierPercent || 5));
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (open && adminToken && activeTab === 'overview') {
+      void fetchAnalytics(analyticsRange, adminToken);
+    }
+  }, [open, adminToken, activeTab, analyticsRange]);
+
+  useEffect(() => {
+    if (open && adminToken && activeTab === 'card') {
+      void fetchCustomers(cardSearch, adminToken);
+    }
+  }, [open, adminToken, activeTab]);
+
+  // Camera QR scanner inside Card tab
+  useEffect(() => {
+    if (!cardCameraActive || !open || activeTab !== 'card') return;
+    let stream: MediaStream | null = null;
+    let rafId = 0;
+    let cancelled = false;
+
+    const startCam = async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment' },
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        if (cardVideoRef.current) {
+          cardVideoRef.current.srcObject = stream;
+          await cardVideoRef.current.play();
+        }
+        const loop = () => {
+          if (cancelled) return;
+          const v = cardVideoRef.current;
+          const c = cardCanvasRef.current;
+          if (v && c && v.readyState === v.HAVE_ENOUGH_DATA) {
+            c.width = v.videoWidth;
+            c.height = v.videoHeight;
+            const ctx = c.getContext('2d');
+            if (ctx) {
+              ctx.drawImage(v, 0, 0, c.width, c.height);
+              const imgData = ctx.getImageData(0, 0, c.width, c.height);
+              const code = jsQR(imgData.data, imgData.width, imgData.height);
+              if (code?.data) {
+                const scanned = code.data.trim().toUpperCase();
+                setCardSearch(scanned);
+                setCardCameraActive(false);
+                if (adminToken) {
+                  void fetchCustomers(scanned, adminToken);
+                }
+                return;
+              }
+            }
+          }
+          rafId = requestAnimationFrame(loop);
+        };
+        rafId = requestAnimationFrame(loop);
+      } catch {
+        setCardCameraActive(false);
+        setCardMsg('Camera unavailable. Search by QR ID or mobile instead.');
+      }
+    };
+    void startCam();
+
+    return () => {
+      cancelled = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+    };
+  }, [cardCameraActive, open, activeTab, adminToken]);
+
+  if (!open) return null;
+
+  const authHeaders = () => ({
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${adminToken || ''}`,
+  });
+
+  const handleAdminLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthLoading(true);
+    try {
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(data.error || 'Incorrect PIN.');
+        return;
+      }
+      setPin('');
+      onAuthSuccess(data.token);
+    } catch {
+      setAuthError('Network error.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  // --- Card & Wallet Actions ---
+  const handleUpdateCustomerCard = async (
+    customerId: string,
+    payload: Record<string, unknown>,
+    successLabel: string,
+  ) => {
+    setCardMsg('');
+    const res = await fetch(`/api/admin/customers/${customerId}`, {
+      method: 'PATCH',
+      headers: authHeaders(),
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setCardMsg(data.error || 'Failed to update customer card.');
+      return;
+    }
+    const updated = data.customer as Customer;
+    setSelectedCard(updated);
+    setManualTierPct(String(updated.tierPercent));
+    setOfflinePct(String(updated.tierPercent));
+    setCustomers((prev) =>
+      prev.map((c) => (c.id === updated.id ? updated : c)),
+    );
+    setCardMsg(successLabel);
+  };
+
+  const handleCreateCustomerCard = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCardMsg('');
+    const res = await fetch('/api/admin/customers', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        name: newCustName,
+        mobile: newCustMobile,
+        walletBalance: Number(newCustWallet) || 0,
+        tierPercent: Number(newCustTier) || 5,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setCardMsg(data.error || 'Could not create QR card.');
+      return;
+    }
+    const created = data.customer as Customer;
+    setCustomers((prev) => [created, ...prev]);
+    setSelectedCard(created);
+    setNewCustName('');
+    setNewCustMobile('');
+    setNewCustWallet('0');
+    setShowNewCardForm(false);
+    setCardMsg(`Created QR Card ${created.qrId} for ${created.name}!`);
+  };
+
+  const handleApplyOfflineSale = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCard) return;
+    setOfflineResult('');
+    const res = await fetch('/api/admin/offline-sale', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        qrId: selectedCard.qrId,
+        amount: Number(offlineAmount),
+        discountPercent: Number(offlinePct),
+        itemTitle: offlineItemTitle.trim() || 'In-Store Counter Purchase',
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setOfflineResult(data.error || 'Counter billing failed.');
+      return;
+    }
+    const updated = data.customer as Customer;
+    setSelectedCard(updated);
+    setCustomers((prev) =>
+      prev.map((c) => (c.id === updated.id ? updated : c)),
+    );
+    if (data.order) {
+      setLastOfflineOrder(data.order as Order);
+    }
+    setOfflineResult(
+      `Bill Saved! Discount: ₹${data.billSummary.discountAmount} (${data.billSummary.discountPercent}%) · Final: ₹${data.billSummary.finalPayable} · Tier now ${updated.tierPercent}%`,
+    );
+    setOfflineAmount('');
+    setOfflineItemTitle('');
+    await onRefreshData();
+    if (adminToken) {
+      void fetchAnalytics(analyticsRange, adminToken);
+    }
+  };
+
+  // --- AI Product Actions ---
+  const handlePhotoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setImagePreview(reader.result);
+        setProductMsg('');
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleAiAnalyze = async () => {
+    if (!imagePreview) return;
+    setAnalyzing(true);
+    setProductMsg('');
+    try {
+      const res = await fetch('/api/admin/analyze-product', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ imageDataUrl: imagePreview }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setProductMsg(data.error || 'AI analysis failed.');
+        return;
+      }
+      const s = data.suggestion;
+      setTitle(s.title || '');
+      setCategory(s.category || 'Accessories');
+      setSubcategory(s.subcategory || '');
+      setDescription(s.description || '');
+      setSpecsText(Array.isArray(s.specs) ? s.specs.join('\n') : '');
+      setAttributes(s.attributes || {});
+      setMrp(String(s.mrp || ''));
+      setPrice(String(s.price || ''));
+      setQrDiscountPercent(String(s.qrDiscountPercent || 10));
+      setProductMsg(
+        'AI auto-filled title, category, smart specs & pricing! Review and click Save.',
+      );
+    } catch {
+      setProductMsg('Network error during Gemini Vision analysis.');
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const resetProductForm = () => {
+    setEditingProductId(null);
+    setTitle('');
+    setDescription('');
+    setSpecsText('');
+    setAttributes({});
+    setMrp('');
+    setPrice('');
+    setQrDiscountPercent('10');
+    setInStock(true);
+    setIsFeatured(true);
+    setFeaturedPriority('1');
+    setImagePreview('');
+  };
+
+  const handleStartEditProduct = (prod: Product) => {
+    setEditingProductId(prod.id);
+    setTitle(prod.title);
+    setCategory(prod.category);
+    setSubcategory(prod.subcategory);
+    setDescription(prod.description || '');
+    setSpecsText(Array.isArray(prod.specs) ? prod.specs.join('\n') : '');
+    setAttributes(prod.attributes || {});
+    setMrp(String(prod.mrp));
+    setPrice(String(prod.price));
+    setQrDiscountPercent(String(prod.qrDiscountPercent || 10));
+    setInStock(prod.inStock !== false);
+    setIsFeatured(Boolean(prod.isFeatured));
+    setFeaturedPriority(String(prod.featuredPriority ?? 10));
+    setImagePreview(prod.imageUrl || '');
+    setProductMsg(`Editing "${prod.title}" — changes save directly to Supabase.`);
+    setActiveTab('ai-product');
+  };
+
+  const handleSaveProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingProduct(true);
+    setProductMsg('');
+    try {
+      const payload = {
+        title,
+        category,
+        subcategory,
+        description,
+        specs: specsText
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        attributes,
+        mrp: Number(mrp),
+        price: Number(price),
+        qrDiscountPercent: Number(qrDiscountPercent),
+        inStock,
+        isFeatured,
+        featuredPriority: Number(featuredPriority) || 10,
+        imageUrl: imagePreview || 'svg:generic',
+      };
+      const isEdit = Boolean(editingProductId);
+      const res = await fetch(
+        isEdit ? `/api/admin/products/${editingProductId}` : '/api/admin/products',
+        {
+          method: isEdit ? 'PATCH' : 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify(payload),
+        },
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setProductMsg(data.error || 'Could not save product.');
+        return;
+      }
+      resetProductForm();
+      setProductMsg(
+        isEdit
+          ? 'Product updated live in Supabase!'
+          : 'Product added live to Store Catalog!',
+      );
+      await onRefreshData();
+    } catch {
+      setProductMsg('Network error saving product.');
+    } finally {
+      setSavingProduct(false);
+    }
+  };
+
+  const handleToggleFeatured = async (prod: Product) => {
+    await fetch(`/api/admin/products/${prod.id}`, {
+      method: 'PATCH',
+      headers: authHeaders(),
+      body: JSON.stringify({ isFeatured: !prod.isFeatured }),
+    });
+    await onRefreshData();
+  };
+
+  const handleUpdatePriority = async (prod: Product, nextPriority: number) => {
+    await fetch(`/api/admin/products/${prod.id}`, {
+      method: 'PATCH',
+      headers: authHeaders(),
+      body: JSON.stringify({ featuredPriority: nextPriority }),
+    });
+    await onRefreshData();
+  };
+
+  const handleDeleteProduct = async (id: string) => {
+    await fetch(`/api/admin/products/${id}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    });
+    await onRefreshData();
+  };
+
+  // --- Category & Campaign Actions ---
+  const handleAddSubcategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCategoryMsg('');
+    const res = await fetch('/api/admin/categories/subcategory', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        category: newSubCategoryDept,
+        subcategory: newSubCategoryName,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setCategoryMsg(data.error || 'Could not add sub-category.');
+      return;
+    }
+    setNewSubCategoryName('');
+    setCategoryMsg('Sub-category added!');
+    onTaxonomyUpdated(data.categoryTaxonomy);
+  };
+
+  const handleRemoveSubcategory = async (
+    dept: MainCategory,
+    subName: string,
+  ) => {
+    setCategoryMsg('');
+    const res = await fetch('/api/admin/categories/subcategory', {
+      method: 'DELETE',
+      headers: authHeaders(),
+      body: JSON.stringify({ category: dept, subcategory: subName }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setCategoryMsg(data.error || 'Could not remove sub-category.');
+      return;
+    }
+    onTaxonomyUpdated(data.categoryTaxonomy);
+  };
+
+  const handleHeroBannerFileChange = (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setHeroBannerPreview(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSaveCampaignSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingSettings(true);
+    setCampaignMsg('');
+    try {
+      const payload: Record<string, unknown> = {
+        offerTickerText: tickerText,
+        offerTickerEnabled: tickerEnabled,
+        offerScheduleStart: offerStart,
+        offerScheduleEnd: offerEnd,
+        referralRewardType: referralType,
+        referralRewardReferrer: Number(referralReferrer) || 0,
+        referralRewardFriend: Number(referralFriend) || 0,
+        loyaltyTiers,
+      };
+      if (heroBannerPreview !== (settings.heroBannerUrl || '')) {
+        payload.heroBannerDataUrl = heroBannerPreview;
+      }
+      const res = await fetch('/api/admin/settings', {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setCampaignMsg(data.error || 'Could not save campaigns.');
+        return;
+      }
+      onSettingsUpdated(data.settings);
+      setCampaignMsg(
+        'Top Ticker, Hero Banner, Refer & Earn & QR Tiers saved live!',
+      );
+    } catch {
+      setCampaignMsg('Network error saving campaigns.');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  // --- Orders & Pincodes ---
+  const handleUpdateOrderStatus = async (
+    orderId: string,
+    status: OrderStatus,
+  ) => {
+    await fetch(`/api/admin/orders/${orderId}/status`, {
+      method: 'PATCH',
+      headers: authHeaders(),
+      body: JSON.stringify({ status }),
+    });
+    await onRefreshData();
+  };
+
+  const handleAiFraudScan = async (orderId: string) => {
+    setScanningOrderId(orderId);
+    try {
+      await fetch(`/api/admin/orders/${orderId}/fraud-check`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      await onRefreshData();
+    } finally {
+      setScanningOrderId(null);
+    }
+  };
+
+  const handleAddPincode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinMsg('');
+    const res = await fetch('/api/admin/pincodes', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        pincode: newPin,
+        villageName: newVillage,
+        district: newDistrict,
+        deliveryCharge: Number(newDeliveryCharge) || 0,
+        isActive: true,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setPinMsg(data.error || 'Could not add pincode.');
+      return;
+    }
+    setNewPin('');
+    setNewVillage('');
+    setNewDeliveryCharge('0');
+    setPinMsg(`Pincode ${data.pincode.pincode} added.`);
+    await onRefreshData();
+  };
+
+  const handleTogglePincode = async (pinObj: ServicePincode) => {
+    await fetch(`/api/admin/pincodes/${pinObj.id}`, {
+      method: 'PATCH',
+      headers: authHeaders(),
+      body: JSON.stringify({ isActive: !pinObj.isActive }),
+    });
+    await onRefreshData();
+  };
+
+  const handleDeletePincode = async (pinObj: ServicePincode) => {
+    const res = await fetch(`/api/admin/pincodes/${pinObj.id}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    });
+    if (res.ok) {
+      setPinMsg(`Deleted pincode ${pinObj.pincode}.`);
+      await onRefreshData();
+    }
+  };
+
+  // --- Overview Logo & PIN ---
+  const handleLogoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setLogoPreview(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSaveLogoSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingSettings(true);
+    setSettingsMsg('');
+    try {
+      const payload: { logoDataUrl?: string } = {};
+      if (logoPreview !== settings.logoUrl) {
+        payload.logoDataUrl = logoPreview;
+      }
+      const res = await fetch('/api/admin/settings', {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setSettingsMsg(data.error || 'Could not update store logo.');
+        return;
+      }
+      onSettingsUpdated(data.settings);
+      setSettingsMsg('Store logo updated live!');
+    } catch {
+      setSettingsMsg('Network error saving logo.');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleChangePin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSettingsMsg('');
+    const res = await fetch('/api/admin/change-pin', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ newPin: newAdminPin }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setSettingsMsg(data.error || 'Failed to update PIN.');
+      return;
+    }
+    setNewAdminPin('');
+    setSettingsMsg('Admin PIN updated securely.');
+  };
+
+  const currentSubcategories =
+    categoryTaxonomy.find((c) => c.category === category)?.subcategories ?? [];
+  const smartFields = getCategoryAttributeFields(category);
+  const maxChartRev = Math.max(
+    1,
+    ...(analytics?.series.map((s) => s.revenue) ?? [1]),
+  );
+
+  const highRiskCount = orders.filter(
+    (o) => o.fraudAnalysis?.riskLevel === 'High Risk Alert',
+  ).length;
+  const displayedOrders =
+    orderRiskFilter === 'high-risk'
+      ? orders.filter((o) => o.fraudAnalysis?.riskLevel === 'High Risk Alert')
+      : orders;
+
+  const ADMIN_BOTTOM_TABS: {
+    id: AdminTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge?: number;
+  }[] = [
+    { id: 'overview', label: 'Overview', icon: BarChart3 },
+    { id: 'card', label: 'Card', icon: CreditCard },
+    {
+      id: 'order-delivery',
+      label: 'Order & Delivery',
+      icon: Truck,
+      badge: orders.length,
+    },
+    { id: 'category-campaign', label: 'Category & Campaign', icon: Layers },
+    { id: 'ai-product', label: 'Add Product with AI', icon: Sparkles },
+  ];
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-0 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Ravi Mobile & Electronic Admin Panel"
+    >
+      <div className="w-full max-w-5xl h-full sm:h-[92vh] bg-white dark:bg-slate-950 sm:rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden">
+        {/* Top Admin Header */}
+        <div className="px-4 sm:px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-900 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <StoreLogo logoUrl={settings.logoUrl} sizeClass="w-9 h-9" />
+            <div className="min-w-0">
+              <h2 className="font-display text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
+                Ravi Mobile Admin Command
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                Owner Dashboard · Pondi Kala (7999697974)
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {adminToken && (
+              <button
+                type="button"
+                onClick={onLogout}
+                className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-rose-600 inline-flex items-center gap-1"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Lock</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Admin Panel"
+              className="min-h-[38px] min-w-[38px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Live Order Alert Banner */}
+        {adminToken && latestAlertOrder && (
+          <div className="px-4 py-2 bg-amber-500 text-slate-950 flex items-center justify-between gap-2 text-xs font-bold shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <BellRing className="w-4 h-4 shrink-0 animate-bounce" />
+              <span className="truncate">
+                New Order! {latestAlertOrder.orderNumber} ·{' '}
+                {latestAlertOrder.customerName} · ₹
+                {latestAlertOrder.totalAmount.toLocaleString('en-IN')}
+                {latestAlertOrder.fraudAnalysis?.riskLevel ===
+                  'High Risk Alert' && ' · ⚠️ High Risk'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('order-delivery');
+                  onDismissAlert();
+                }}
+                className="px-2.5 py-1 rounded-lg bg-slate-950 text-white whitespace-nowrap"
+              >
+                Open
+              </button>
+              <button
+                type="button"
+                onClick={onDismissAlert}
+                aria-label="Dismiss alert"
+                className="p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!adminToken ? (
+          <div className="flex-1 flex items-center justify-center p-6">
+            <form
+              onSubmit={handleAdminLogin}
+              className="w-full max-w-sm p-6 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 text-center"
+            >
+              <div className="w-12 h-12 rounded-2xl bg-rose-600 text-white mx-auto flex items-center justify-center">
+                <Lock className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                  Admin PIN Verification
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Enter store PIN (Default: 7974)
+                </p>
+              </div>
+              <input
+                type="password"
+                inputMode="numeric"
+                required
+                value={pin}
+                onChange={(e) => setPin(e.target.value)}
+                placeholder="Enter PIN"
+                className="w-full h-11 px-4 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-center text-lg font-mono tracking-[0.4em] text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
+              />
+              {authError && (
+                <p className="text-xs font-medium text-rose-600">{authError}</p>
+              )}
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold"
+              >
+                {authLoading ? 'Verifying...' : 'Unlock Admin Panel'}
+              </button>
+            </form>
+          </div>
+        ) : (
+          <>
+            {/* Scrollable Admin Workspace */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
+              {/* ============================================================
+                  TAB 1: OVERVIEW (Analytics, Quick KPIs, Logo & Security)
+                 ============================================================ */}
+              {activeTab === 'overview' && (
+                <div className="space-y-6">
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 tabular-nums">
+                    <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                      <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                        <Package className="w-3.5 h-3.5 text-rose-600" />
+                        <span>Total Products</span>
+                      </div>
+                      <div className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1">
+                        {analytics?.totalProducts ?? products.length}
+                      </div>
+                    </div>
+
+                    <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                      <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                        <CreditCard className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
+                        <span>Active QR Cards</span>
+                      </div>
+                      <div className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1">
+                        {analytics?.activeQrCardsCount ??
+                          analytics?.loyaltyUsersCount ??
+                          1}
+                      </div>
+                    </div>
+
+                    <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                      <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                        <MapPin className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Active Pincodes</span>
+                      </div>
+                      <div className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1">
+                        {analytics?.activePincodes ??
+                          pincodes.filter((p) => p.isActive).length}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('card')}
+                      className="p-4 rounded-2xl bg-slate-900 dark:bg-slate-800 text-white text-left flex flex-col justify-between hover:bg-slate-800 transition-colors"
+                    >
+                      <div className="text-xs text-amber-300 font-semibold flex items-center gap-1.5">
+                        <QrCode className="w-4 h-4" />
+                        <span>QR &amp; Wallet</span>
+                      </div>
+                      <div className="text-sm font-extrabold mt-1">
+                        Open Card Controller
+                      </div>
+                    </button>
+                  </div>
+
+                  {/* Sales & Revenue Growth Analytics */}
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                          Sales &amp; Revenue Growth Analytics
+                        </h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Online orders and counter QR sales combined
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-900 p-1 rounded-xl border border-slate-200 dark:border-slate-800">
+                        {(['7D', '30D', '6M', '1Y'] as const).map((r) => (
+                          <button
+                            key={r}
+                            type="button"
+                            onClick={() => setAnalyticsRange(r)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                              analyticsRange === r
+                                ? 'bg-blue-700 text-white'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                            }`}
+                          >
+                            {r}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 tabular-nums">
+                      <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          Revenue ({analyticsRange})
+                        </div>
+                        <div className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1">
+                          ₹
+                          {(analytics?.totalRevenue ?? 0).toLocaleString(
+                            'en-IN',
+                          )}
+                        </div>
+                      </div>
+                      <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          Total Orders ({analyticsRange})
+                        </div>
+                        <div className="text-2xl font-extrabold text-blue-700 dark:text-blue-400 mt-1">
+                          {analytics?.ordersCount ?? 0}
+                        </div>
+                      </div>
+                      <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          QR Discounts ({analyticsRange})
+                        </div>
+                        <div className="text-2xl font-extrabold text-rose-600 dark:text-rose-400 mt-1">
+                          ₹
+                          {(analytics?.qrDiscountsGiven ?? 0).toLocaleString(
+                            'en-IN',
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+                      <div className="flex items-center justify-between text-xs font-semibold text-slate-600 dark:text-slate-300">
+                        <span>Growth Chart ({analyticsRange})</span>
+                        {analyticsLoading && <span>Updating...</span>}
+                      </div>
+                      <div className="h-44 flex items-end justify-between gap-2 pt-6">
+                        {(analytics?.series ?? []).map((pt, idx) => {
+                          const heightPct = Math.max(
+                            8,
+                            Math.round((pt.revenue / maxChartRev) * 100),
+                          );
+                          return (
+                            <div
+                              key={`${pt.label}-${idx}`}
+                              className="flex-1 flex flex-col items-center justify-end h-full gap-1.5 min-w-0"
+                            >
+                              <span className="text-[10px] font-mono font-semibold tabular-nums text-slate-500 dark:text-slate-400 truncate max-w-full">
+                                {pt.revenue > 0
+                                  ? `₹${Math.round(pt.revenue / 100) / 10}k`
+                                  : '₹0'}
+                              </span>
+                              <div className="w-full max-w-[44px] flex-1 flex items-end">
+                                <div
+                                  style={{ height: `${heightPct}%` }}
+                                  title={`${pt.label}: ₹${pt.revenue.toLocaleString('en-IN')} (${pt.count} orders)`}
+                                  className="w-full rounded-t-xl bg-gradient-to-t from-blue-700 to-rose-600 transition-all duration-300"
+                                />
+                              </div>
+                              <span className="text-[10px] font-medium text-slate-600 dark:text-slate-400 truncate max-w-full">
+                                {pt.label}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Store Logo Uploader & Change PIN */}
+                  <div className="grid lg:grid-cols-2 gap-4">
+                    <form
+                      onSubmit={handleSaveLogoSettings}
+                      className="p-5 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4"
+                    >
+                      <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                        Store Logo Uploader &amp; Identity
+                      </h3>
+                      <div className="flex flex-wrap items-center gap-4">
+                        <StoreLogo logoUrl={logoPreview} sizeClass="w-16 h-16" />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="h-10 px-3.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5">
+                            <ImagePlus className="w-4 h-4" />
+                            <span>Upload Logo</span>
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp"
+                              onChange={handleLogoFileChange}
+                              className="hidden"
+                            />
+                          </label>
+                          {logoPreview && (
+                            <button
+                              type="button"
+                              onClick={() => setLogoPreview('')}
+                              className="h-10 px-3 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300"
+                            >
+                              Reset Default RM
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="submit"
+                          disabled={savingSettings}
+                          className="min-h-[40px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold"
+                        >
+                          {savingSettings ? 'Saving...' : 'Save Store Logo'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('category-campaign')}
+                          className="min-h-[40px] px-3.5 rounded-xl bg-orange-50 dark:bg-orange-950/50 text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-800 text-xs font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <Wrench className="w-3.5 h-3.5" />
+                          <span>Repair &amp; 9:16 Video Settings</span>
+                        </button>
+                      </div>
+                    </form>
+
+                    <form
+                      onSubmit={handleChangePin}
+                      className="p-5 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4"
+                    >
+                      <h3 className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <KeyRound className="w-4 h-4 text-amber-500" />
+                        <span>Shop Security &amp; Admin PIN</span>
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Update the 4–8 digit PIN used to unlock Admin Command
+                        (Default: 7974).
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          minLength={4}
+                          maxLength={8}
+                          required
+                          value={newAdminPin}
+                          onChange={(e) =>
+                            setNewAdminPin(e.target.value.replace(/\D/g, ''))
+                          }
+                          placeholder="New 4-8 Digit PIN"
+                          className="flex-1 h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono text-slate-900 dark:text-white"
+                        />
+                        <button
+                          type="submit"
+                          className="h-10 px-4 rounded-xl bg-slate-900 dark:bg-slate-800 text-white text-xs font-semibold"
+                        >
+                          Update PIN
+                        </button>
+                      </div>
+                      {settingsMsg && (
+                        <p className="text-xs font-semibold text-blue-700 dark:text-blue-400">
+                          {settingsMsg}
+                        </p>
+                      )}
+                    </form>
+                  </div>
+                </div>
+              )}
+
+              {/* ============================================================
+                  TAB 2: CARD (All-Access QR Card & Wallet Controller)
+                 ============================================================ */}
+              {activeTab === 'card' && (
+                <div className="space-y-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <CreditCard className="w-5 h-5 text-rose-600" />
+                        <span>All-Access QR Card &amp; Wallet Controller</span>
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Manage customer wallets, points, 5%–25% discounts, block
+                        cards, or issue new offline QR cards
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCardCameraActive((p) => !p)}
+                        className="h-10 px-3.5 rounded-xl bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <Camera className="w-4 h-4" />
+                        <span>
+                          {cardCameraActive ? 'Stop Cam' : 'Scan QR'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowNewCardForm((p) => !p)}
+                        className="h-10 px-3.5 rounded-xl bg-rose-600 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <UserPlus className="w-4 h-4" />
+                        <span>New Card</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {cardCameraActive && (
+                    <div className="rounded-2xl overflow-hidden bg-slate-900 aspect-video max-w-md relative">
+                      <video
+                        ref={cardVideoRef}
+                        playsInline
+                        muted
+                        className="w-full h-full object-cover"
+                      />
+                      <canvas ref={cardCanvasRef} className="hidden" />
+                    </div>
+                  )}
+
+                  {showNewCardForm && (
+                    <form
+                      onSubmit={handleCreateCustomerCard}
+                      className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-rose-200 dark:border-rose-900 space-y-3"
+                    >
+                      <div className="text-sm font-bold text-slate-900 dark:text-white">
+                        Create Offline Customer QR Card
+                      </div>
+                      <div className="grid sm:grid-cols-4 gap-2.5">
+                        <input
+                          type="text"
+                          required
+                          value={newCustName}
+                          onChange={(e) => setNewCustName(e.target.value)}
+                          placeholder="Customer Name"
+                          className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-900 dark:text-white"
+                        />
+                        <input
+                          type="tel"
+                          required
+                          maxLength={10}
+                          value={newCustMobile}
+                          onChange={(e) =>
+                            setNewCustMobile(e.target.value.replace(/\D/g, ''))
+                          }
+                          placeholder="10-Digit Mobile"
+                          className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-mono text-slate-900 dark:text-white"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          value={newCustWallet}
+                          onChange={(e) => setNewCustWallet(e.target.value)}
+                          placeholder="Starting Wallet ₹"
+                          className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-mono text-slate-900 dark:text-white"
+                        />
+                        <input
+                          type="number"
+                          min={5}
+                          max={25}
+                          value={newCustTier}
+                          onChange={(e) => setNewCustTier(e.target.value)}
+                          placeholder="Discount % (5-25)"
+                          className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-mono text-slate-900 dark:text-white"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="h-10 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold"
+                      >
+                        Generate &amp; Issue QR Card
+                      </button>
+                    </form>
+                  )}
+
+                  {/* Search Bar */}
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (adminToken) void fetchCustomers(cardSearch, adminToken);
+                    }}
+                    className="flex items-center gap-2"
+                  >
+                    <div className="relative flex-1">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={cardSearch}
+                        onChange={(e) => setCardSearch(e.target.value)}
+                        placeholder="Search by Name, 10-digit Mobile, or QR ID (RME-1001)..."
+                        className="w-full h-10 pl-10 pr-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm text-slate-900 dark:text-white"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="h-10 px-4 rounded-xl bg-slate-900 dark:bg-slate-800 text-white text-xs font-semibold"
+                    >
+                      Find
+                    </button>
+                  </form>
+
+                  {cardMsg && (
+                    <div className="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 text-xs font-semibold text-blue-700 dark:text-blue-300">
+                      {cardMsg}
+                    </div>
+                  )}
+
+                  <div className="grid lg:grid-cols-12 gap-5">
+                    {/* Customer List */}
+                    <div className="lg:col-span-5 space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+                      {customers.map((c) => {
+                        const isSel = selectedCard?.id === c.id;
+                        const blocked = c.isActive === false;
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedCard(c);
+                              setManualTierPct(String(c.tierPercent || 5));
+                              setOfflinePct(String(c.tierPercent || 5));
+                              setCardMsg('');
+                              setOfflineResult('');
+                            }}
+                            className={`w-full text-left p-3.5 rounded-2xl border transition-colors ${
+                              isSel
+                                ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-600'
+                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="font-bold text-sm text-slate-900 dark:text-white truncate">
+                                {c.name}
+                              </div>
+                              <span
+                                className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                                  blocked
+                                    ? 'bg-rose-600 text-white'
+                                    : 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-300'
+                                }`}
+                              >
+                                {blocked ? 'BLOCKED' : `${c.tierPercent}% OFF`}
+                              </span>
+                            </div>
+                            <div className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
+                              {c.qrId} · +91 {c.mobile}
+                            </div>
+                            <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mt-1 tabular-nums">
+                              Wallet: ₹{(c.walletBalance ?? 0).toLocaleString('en-IN')} ·{' '}
+                              {c.points} pts
+                            </div>
+                          </button>
+                        );
+                      })}
+                      {customers.length === 0 && (
+                        <div className="p-6 text-center text-xs text-slate-500 rounded-2xl border border-slate-200 dark:border-slate-800">
+                          No matching customer cards found.
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Selected Customer Full Controller */}
+                    <div className="lg:col-span-7">
+                      {selectedCard ? (
+                        <div className="p-5 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div>
+                              <div className="text-xs font-mono font-bold text-blue-700 dark:text-blue-400">
+                                {selectedCard.qrId} · +91 {selectedCard.mobile}
+                              </div>
+                              <h4 className="font-display text-lg font-extrabold text-slate-900 dark:text-white">
+                                {selectedCard.name}
+                              </h4>
+                              <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
+                                {selectedCard.visitsCount} Visits · Total Savings
+                                ₹{selectedCard.totalSavings.toLocaleString('en-IN')}
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleUpdateCustomerCard(
+                                  selectedCard.id,
+                                  { isActive: selectedCard.isActive === false },
+                                  selectedCard.isActive === false
+                                    ? `${selectedCard.qrId} Activated!`
+                                    : `${selectedCard.qrId} Blocked!`,
+                                )
+                              }
+                              className={`h-9 px-3.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 ${
+                                selectedCard.isActive === false
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-rose-600 text-white'
+                              }`}
+                            >
+                              {selectedCard.isActive === false ? (
+                                <>
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>Activate Card</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Ban className="w-3.5 h-3.5" />
+                                  <span>Block Card</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+
+                          {/* Wallet & Points Controls */}
+                          <div className="grid sm:grid-cols-2 gap-4 tabular-nums">
+                            <div className="p-4 rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                              <div className="flex items-center justify-between">
+                                <span className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                                  <Wallet className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+                                  <span>Wallet Balance</span>
+                                </span>
+                                <span className="text-base font-extrabold text-emerald-600 dark:text-emerald-400">
+                                  ₹
+                                  {(
+                                    selectedCard.walletBalance ?? 0
+                                  ).toLocaleString('en-IN')}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="number"
+                                  min={1}
+                                  value={walletInput}
+                                  onChange={(e) => setWalletInput(e.target.value)}
+                                  className="w-20 h-9 px-2 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleUpdateCustomerCard(
+                                      selectedCard.id,
+                                      {
+                                        walletDelta:
+                                          Math.abs(Number(walletInput)) || 0,
+                                      },
+                                      `Added ₹${walletInput} to wallet.`,
+                                    )
+                                  }
+                                  className="flex-1 h-9 rounded-lg bg-emerald-600 text-white text-xs font-bold"
+                                >
+                                  + Add ₹
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleUpdateCustomerCard(
+                                      selectedCard.id,
+                                      {
+                                        walletDelta: -(
+                                          Math.abs(Number(walletInput)) || 0
+                                        ),
+                                      },
+                                      `Deducted ₹${walletInput} from wallet.`,
+                                    )
+                                  }
+                                  className="flex-1 h-9 rounded-lg bg-rose-600 text-white text-xs font-bold"
+                                >
+                                  - Deduct
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="p-4 rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                              <div className="flex items-center justify-between">
+                                <span className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                                  <Award className="w-4 h-4 text-amber-500" />
+                                  <span>Reward Points</span>
+                                </span>
+                                <span className="text-base font-extrabold text-slate-900 dark:text-white">
+                                  {selectedCard.points} pts
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="number"
+                                  min={1}
+                                  value={pointsInput}
+                                  onChange={(e) => setPointsInput(e.target.value)}
+                                  className="w-20 h-9 px-2 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleUpdateCustomerCard(
+                                      selectedCard.id,
+                                      {
+                                        pointsDelta:
+                                          Math.abs(Number(pointsInput)) || 0,
+                                      },
+                                      `Added ${pointsInput} points.`,
+                                    )
+                                  }
+                                  className="flex-1 h-9 rounded-lg bg-blue-700 text-white text-xs font-bold"
+                                >
+                                  + Add
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleUpdateCustomerCard(
+                                      selectedCard.id,
+                                      {
+                                        pointsDelta: -(
+                                          Math.abs(Number(pointsInput)) || 0
+                                        ),
+                                      },
+                                      `Deducted ${pointsInput} points.`,
+                                    )
+                                  }
+                                  className="flex-1 h-9 rounded-lg bg-slate-700 text-white text-xs font-bold"
+                                >
+                                  - Deduct
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Manual Discount Tier Override (5%-25%) */}
+                          <div className="p-4 rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <div className="text-xs font-bold text-slate-900 dark:text-white">
+                                Manual QR Discount Override (5%–25%)
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                Current active profit discount:{' '}
+                                {selectedCard.tierPercent}%
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="number"
+                                min={5}
+                                max={25}
+                                value={manualTierPct}
+                                onChange={(e) => setManualTierPct(e.target.value)}
+                                className="w-20 h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-center text-slate-900 dark:text-white"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleUpdateCustomerCard(
+                                    selectedCard.id,
+                                    {
+                                      tierPercent: Number(manualTierPct) || 5,
+                                    },
+                                    `Discount % updated to ${manualTierPct}%`,
+                                  )
+                                }
+                                className="h-9 px-3.5 rounded-lg bg-amber-500 text-slate-950 text-xs font-extrabold"
+                              >
+                                Set %
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Counter QR Billing */}
+                          <form
+                            onSubmit={handleApplyOfflineSale}
+                            className="p-4 rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3"
+                          >
+                            <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                              <QrCode className="w-4 h-4 text-rose-600" />
+                              <span>Counter QR Billing for {selectedCard.qrId}</span>
+                            </div>
+                            <input
+                              type="text"
+                              value={offlineItemTitle}
+                              onChange={(e) => setOfflineItemTitle(e.target.value)}
+                              placeholder="Item Name (e.g., Redmi 13C / Solar Bulb)"
+                              className="w-full h-10 px-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-900 dark:text-white"
+                            />
+                            <div className="grid grid-cols-2 gap-2.5">
+                              <input
+                                type="number"
+                                min={1}
+                                required
+                                value={offlineAmount}
+                                onChange={(e) => setOfflineAmount(e.target.value)}
+                                placeholder="Bill Amount ₹"
+                                className="h-10 px-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-sm font-mono text-slate-900 dark:text-white"
+                              />
+                              <input
+                                type="number"
+                                min={5}
+                                max={25}
+                                required
+                                value={offlinePct}
+                                onChange={(e) => setOfflinePct(e.target.value)}
+                                placeholder="Discount %"
+                                className="h-10 px-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-sm font-mono text-slate-900 dark:text-white"
+                              />
+                            </div>
+                            <button
+                              type="submit"
+                              className="w-full h-10 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold"
+                            >
+                              Apply QR Discount &amp; Record Counter Sale
+                            </button>
+                            {offlineResult && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                                  {offlineResult}
+                                </p>
+                                {lastOfflineOrder && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setInvoiceEditMode(false);
+                                      setInvoiceAutoPrint(false);
+                                      setInvoiceOrder(lastOfflineOrder);
+                                    }}
+                                    className="h-8 px-3 rounded-lg bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1"
+                                  >
+                                    <Printer className="w-3.5 h-3.5" />
+                                    <span>View / Print Bill</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </form>
+                        </div>
+                      ) : (
+                        <div className="p-10 text-center rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+                          Select a customer QR card or scan one to manage Wallet,
+                          Points, Discount %, and Counter Billing.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ============================================================
+                  TAB 3: ORDER & DELIVERY (Live Orders, AI Fraud Shield & Pincodes)
+                 ============================================================ */}
+              {activeTab === 'order-delivery' && (
+                <div className="space-y-8">
+                  {/* Live Orders & AI Fraud Shield */}
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                          <ShieldCheck className="w-5 h-5 text-blue-700 dark:text-blue-400" />
+                          <span>Live Orders &amp; AI Fraud Shield</span>
+                        </h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Flags suspicious orders, offers one-tap Verify Call, and
+                          updates customer delivery tracker live
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-900 p-1 rounded-xl border border-slate-200 dark:border-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => setOrderRiskFilter('all')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                            orderRiskFilter === 'all'
+                              ? 'bg-blue-700 text-white'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          All ({orders.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOrderRiskFilter('high-risk')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                            orderRiskFilter === 'high-risk'
+                              ? 'bg-rose-600 text-white'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          High Risk ({highRiskCount})
+                        </button>
+                      </div>
+                    </div>
+
+                    {displayedOrders.length === 0 ? (
+                      <div className="p-8 text-center rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm text-slate-500">
+                        No matching orders found.
+                      </div>
+                    ) : (
+                      displayedOrders.map((ord) => {
+                        const fraud = ord.fraudAnalysis;
+                        const isHighRisk =
+                          fraud?.riskLevel === 'High Risk Alert';
+
+                        return (
+                          <div
+                            key={ord.id}
+                            className={`p-4 sm:p-5 rounded-2xl border space-y-3 ${
+                              isHighRisk
+                                ? 'bg-rose-50/70 dark:bg-rose-950/20 border-rose-300 dark:border-rose-900'
+                                : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-mono text-xs font-bold text-blue-700 dark:text-blue-400">
+                                    {ord.orderNumber} · {ord.paymentMethod}
+                                  </span>
+
+                                  <span
+                                    className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 ${
+                                      isHighRisk
+                                        ? 'bg-rose-600 text-white'
+                                        : 'bg-emerald-600 text-white'
+                                    }`}
+                                  >
+                                    {isHighRisk ? (
+                                      <AlertTriangle className="w-3 h-3" />
+                                    ) : (
+                                      <ShieldCheck className="w-3 h-3" />
+                                    )}
+                                    <span>
+                                      {fraud?.riskLevel || 'Safe'} (Risk{' '}
+                                      {fraud?.score ?? 0}%)
+                                    </span>
+                                  </span>
+                                </div>
+
+                                <div className="text-sm font-bold text-slate-900 dark:text-white">
+                                  {ord.customerName} (+91 {ord.mobile})
+                                </div>
+                                <div className="text-xs text-slate-600 dark:text-slate-400">
+                                  {ord.address} · {ord.villageName} (
+                                  {ord.pincode})
+                                </div>
+                              </div>
+
+                              <div className="text-right tabular-nums space-y-1">
+                                <div className="text-lg font-extrabold text-slate-900 dark:text-white">
+                                  ₹{ord.totalAmount.toLocaleString('en-IN')}
+                                </div>
+                                {ord.qrCodeUsed && (
+                                  <div className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
+                                    QR: {ord.qrCodeUsed} (-₹
+                                    {ord.qrDiscountAmount})
+                                  </div>
+                                )}
+                                <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setInvoiceEditMode(true);
+                                      setInvoiceAutoPrint(false);
+                                      setInvoiceOrder(ord);
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-bold inline-flex items-center gap-1"
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    <span>View / Edit Bill</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setInvoiceEditMode(false);
+                                      setInvoiceAutoPrint(true);
+                                      setInvoiceOrder(ord);
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                                  >
+                                    <Printer className="w-3 h-3" />
+                                    <span>Print Bill</span>
+                                  </button>
+                                  <a
+                                    href={`tel:+91${ord.mobile}`}
+                                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1"
+                                  >
+                                    <PhoneCall className="w-3 h-3 text-emerald-600" />
+                                    <span>Verify Call</span>
+                                  </a>
+                                  <button
+                                    type="button"
+                                    disabled={scanningOrderId === ord.id}
+                                    onClick={() => void handleAiFraudScan(ord.id)}
+                                    className="px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-slate-800 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                                  >
+                                    <Sparkles className="w-3 h-3 text-amber-400" />
+                                    <span>
+                                      {scanningOrderId === ord.id
+                                        ? 'Scanning...'
+                                        : 'AI Deep Scan'}
+                                    </span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+
+                            {fraud && fraud.reasons.length > 0 && (
+                              <div className="text-xs text-slate-700 dark:text-slate-300 bg-white/80 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2">
+                                <span className="font-semibold">
+                                  AI Fraud Shield:{' '}
+                                </span>
+                                {fraud.reasons.join(' · ')}
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                              {ORDER_STATUS_STEPS.map((st) => (
+                                <button
+                                  key={st}
+                                  type="button"
+                                  onClick={() =>
+                                    void handleUpdateOrderStatus(ord.id, st)
+                                  }
+                                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                                    ord.status === st
+                                      ? 'bg-blue-700 text-white'
+                                      : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                                  }`}
+                                >
+                                  {st}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {/* Single-by-Single Pincode Manager */}
+                  <div className="space-y-4 pt-4 border-t border-slate-200 dark:border-slate-800">
+                    <form
+                      onSubmit={handleAddPincode}
+                      className="p-5 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4"
+                    >
+                      <h3 className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <MapPin className="w-4 h-4 text-rose-600" />
+                        <span>Single-by-Single Pincode Manager</span>
+                      </h3>
+                      <div className="grid sm:grid-cols-4 gap-3">
+                        <input
+                          type="text"
+                          maxLength={6}
+                          required
+                          value={newPin}
+                          onChange={(e) =>
+                            setNewPin(e.target.value.replace(/\D/g, ''))
+                          }
+                          placeholder="6-Digit Pincode"
+                          className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono text-slate-900 dark:text-white"
+                        />
+                        <input
+                          type="text"
+                          required
+                          value={newVillage}
+                          onChange={(e) => setNewVillage(e.target.value)}
+                          placeholder="Village / Area Name"
+                          className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white"
+                        />
+                        <select
+                          value={newDistrict}
+                          onChange={(e) =>
+                            setNewDistrict(
+                              e.target.value as 'Shahdol' | 'Umaria',
+                            )
+                          }
+                          className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white"
+                        >
+                          <option value="Shahdol">Shahdol</option>
+                          <option value="Umaria">Umaria</option>
+                        </select>
+                        <input
+                          type="number"
+                          min={0}
+                          value={newDeliveryCharge}
+                          onChange={(e) => setNewDeliveryCharge(e.target.value)}
+                          placeholder="Delivery ₹"
+                          className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono text-slate-900 dark:text-white"
+                        />
+                      </div>
+                      {pinMsg && (
+                        <p className="text-xs font-semibold text-blue-700 dark:text-blue-400">
+                          {pinMsg}
+                        </p>
+                      )}
+                      <button
+                        type="submit"
+                        className="h-10 px-5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>Add Pincode</span>
+                      </button>
+                    </form>
+
+                    <div className="grid sm:grid-cols-2 gap-2.5">
+                      {pincodes.map((p) => (
+                        <div
+                          key={p.id}
+                          className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
+                        >
+                          <div>
+                            <div className="text-sm font-bold text-slate-900 dark:text-white font-mono">
+                              {p.pincode} · {p.villageName}
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400">
+                              Dist. {p.district} ·{' '}
+                              {p.deliveryCharge === 0
+                                ? 'Free Delivery'
+                                : `₹${p.deliveryCharge} Delivery`}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void handleTogglePincode(p)}
+                              className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold ${
+                                p.isActive
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                              }`}
+                            >
+                              {p.isActive ? 'Active' : 'Inactive'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeletePincode(p)}
+                              aria-label={`Delete pincode ${p.pincode}`}
+                              className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ============================================================
+                  TAB 4: CATEGORY & CAMPAIGN
+                 ============================================================ */}
+              {activeTab === 'category-campaign' && (
+                <div className="space-y-8">
+                  {/* Offer Ticker (Schedule & Text), Hero Banner, Refer & Earn, QR Tiers */}
+                  <form
+                    onSubmit={handleSaveCampaignSettings}
+                    className="p-5 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-6"
+                  >
+                    {/* Top Marquee Offer Controller */}
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between">
+                        <label className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                          <Megaphone className="w-4 h-4 text-rose-600" />
+                          <span>Top Marquee Offer Controller</span>
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={tickerEnabled}
+                            onChange={(e) => setTickerEnabled(e.target.checked)}
+                            className="rounded text-rose-600"
+                          />
+                          <span>Ticker ON</span>
+                        </label>
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={tickerText}
+                        onChange={(e) => setTickerText(e.target.value)}
+                        className="w-full p-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-900 dark:text-white"
+                      />
+                      <div className="grid sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1 flex items-center gap-1">
+                            <CalendarClock className="w-3.5 h-3.5" />
+                            <span>Schedule Start (Optional)</span>
+                          </label>
+                          <input
+                            type="datetime-local"
+                            value={offerStart}
+                            onChange={(e) => setOfferStart(e.target.value)}
+                            className="w-full h-9 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1 flex items-center gap-1">
+                            <CalendarClock className="w-3.5 h-3.5" />
+                            <span>Schedule End (Optional)</span>
+                          </label>
+                          <input
+                            type="datetime-local"
+                            value={offerEnd}
+                            onChange={(e) => setOfferEnd(e.target.value)}
+                            className="w-full h-9 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Hero Banner Image Controller */}
+                    <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">
+                      <div className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <ImagePlus className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+                        <span>Home Hero Banner Image Controller</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-4">
+                        <img
+                          src={
+                            heroBannerPreview ||
+                            '/src/assets/images/hero_electronics_store_1797186275158.jpg'
+                          }
+                          alt="Hero Banner Preview"
+                          referrerPolicy="no-referrer"
+                          className="w-36 h-20 rounded-xl object-cover border border-slate-200 dark:border-slate-700"
+                        />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="h-9 px-3.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5">
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>Upload Hero Banner</span>
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp"
+                              onChange={handleHeroBannerFileChange}
+                              className="hidden"
+                            />
+                          </label>
+                          {heroBannerPreview && (
+                            <button
+                              type="button"
+                              onClick={() => setHeroBannerPreview('')}
+                              className="h-9 px-3 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300"
+                            >
+                              Reset Default Banner
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Refer & Earn Reward Controller */}
+                    <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">
+                      <div className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <Gift className="w-4 h-4 text-rose-600" />
+                        <span>Refer &amp; Earn Reward Controller</span>
+                      </div>
+                      <div className="grid sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                            Reward Type
+                          </label>
+                          <select
+                            value={referralType}
+                            onChange={(e) =>
+                              setReferralType(
+                                e.target.value === 'wallet' ? 'wallet' : 'points',
+                              )
+                            }
+                            className="w-full h-9 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-white"
+                          >
+                            <option value="points">Loyalty Points</option>
+                            <option value="wallet">Wallet Cash (₹)</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                            Referrer Bonus (
+                            {referralType === 'wallet' ? '₹' : 'pts'})
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={referralReferrer}
+                            onChange={(e) => setReferralReferrer(e.target.value)}
+                            className="w-full h-9 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                            Friend Signup Bonus (
+                            {referralType === 'wallet' ? '₹' : 'pts'})
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={referralFriend}
+                            onChange={(e) => setReferralFriend(e.target.value)}
+                            className="w-full h-9 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* QR Loyalty Tiers */}
+                    <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">
+                      <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+                        <Award className="w-4 h-4 text-amber-500" />
+                        <span>QR Loyalty Discount Tiers (5%–25%)</span>
+                      </div>
+                      <div className="space-y-2">
+                        {loyaltyTiers.map((tier, idx) => (
+                          <div
+                            key={idx}
+                            className="grid grid-cols-3 gap-2.5 p-2.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                          >
+                            <div>
+                              <label className="block text-[10px] text-slate-500 mb-0.5">
+                                Tier Name
+                              </label>
+                              <input
+                                type="text"
+                                value={tier.name}
+                                onChange={(e) =>
+                                  setLoyaltyTiers((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx
+                                        ? { ...item, name: e.target.value }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                                className="w-full h-8 px-2 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] text-slate-500 mb-0.5">
+                                Discount % (5–25)
+                              </label>
+                              <input
+                                type="number"
+                                min={5}
+                                max={25}
+                                value={tier.percent}
+                                onChange={(e) =>
+                                  setLoyaltyTiers((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx
+                                        ? {
+                                            ...item,
+                                            percent: Number(e.target.value),
+                                          }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                                className="w-full h-8 px-2 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] text-slate-500 mb-0.5">
+                                Min Visits
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                value={tier.minVisits}
+                                onChange={(e) =>
+                                  setLoyaltyTiers((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx
+                                        ? {
+                                            ...item,
+                                            minVisits: Number(e.target.value),
+                                          }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                                className="w-full h-8 px-2 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {campaignMsg && (
+                      <p className="text-xs font-semibold text-blue-700 dark:text-blue-400">
+                        {campaignMsg}
+                      </p>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={savingSettings}
+                      className="min-h-[42px] px-5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-semibold"
+                    >
+                      {savingSettings
+                        ? 'Saving Campaigns...'
+                        : 'Save All Campaign Settings'}
+                    </button>
+                  </form>
+
+                  {/* Mobile Repairing Section & 9:16 Video Controller */}
+                  <AdminRepairControlCard
+                    adminToken={adminToken}
+                    settings={settings}
+                    onSettingsUpdated={onSettingsUpdated}
+                  />
+
+                  {/* Dynamic Sub-Category Manager */}
+                  <div className="space-y-4">
+                    <form
+                      onSubmit={handleAddSubcategory}
+                      className="p-5 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4"
+                    >
+                      <div>
+                        <h3 className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                          <FolderPlus className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+                          <span>Dynamic Sub-Category Manager</span>
+                        </h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Add or remove sub-categories across Mobiles,
+                          Accessories, Fashion &amp; Electronics &amp; Solar
+                        </p>
+                      </div>
+                      <div className="grid sm:grid-cols-3 gap-3">
+                        <select
+                          value={newSubCategoryDept}
+                          onChange={(e) =>
+                            setNewSubCategoryDept(
+                              e.target.value as MainCategory,
+                            )
+                          }
+                          className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white"
+                        >
+                          {categoryTaxonomy.map((t) => (
+                            <option key={t.category} value={t.category}>
+                              {t.category}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          required
+                          value={newSubCategoryName}
+                          onChange={(e) =>
+                            setNewSubCategoryName(e.target.value)
+                          }
+                          placeholder="e.g., Smart Ring / Solar Fan / Neckband"
+                          className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white"
+                        />
+                        <button
+                          type="submit"
+                          className="h-10 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                        >
+                          <Plus className="w-4 h-4" />
+                          <span>Add Sub-Category</span>
+                        </button>
+                      </div>
+                      {categoryMsg && (
+                        <p className="text-xs font-semibold text-blue-700 dark:text-blue-400">
+                          {categoryMsg}
+                        </p>
+                      )}
+                    </form>
+
+                    <div className="grid sm:grid-cols-2 gap-4">
+                      {categoryTaxonomy.map((dept) => (
+                        <div
+                          key={dept.category}
+                          className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3"
+                        >
+                          <div className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                            {dept.category}
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {dept.subcategories.map((sub) => (
+                              <span
+                                key={sub}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200"
+                              >
+                                <span>{sub}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleRemoveSubcategory(
+                                      dept.category,
+                                      sub,
+                                    )
+                                  }
+                                  aria-label={`Remove ${sub}`}
+                                  className="text-slate-400 hover:text-rose-600"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Featured Product Order Manager */}
+                  <div className="space-y-3">
+                    <h4 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                      Featured Product Order Manager ({products.length})
+                    </h4>
+                    <div className="space-y-2.5">
+                      {products.map((prod) => (
+                        <div
+                          key={prod.id}
+                          className="p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
+                        >
+                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <ProductVisual
+                              imageUrl={prod.imageUrl}
+                              title={prod.title}
+                              className="w-12 h-12 rounded-xl shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                                {prod.title}
+                              </div>
+                              <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                                {prod.category} · {prod.subcategory} · ₹
+                                {prod.price.toLocaleString('en-IN')}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleFeatured(prod)}
+                              className={`h-8 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 border ${
+                                prod.isFeatured
+                                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300'
+                                  : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500'
+                              }`}
+                            >
+                              <Pin className="w-3 h-3" />
+                              <span>
+                                {prod.isFeatured ? 'Pinned Top' : 'Pin Top'}
+                              </span>
+                            </button>
+
+                            <input
+                              type="number"
+                              min={1}
+                              defaultValue={prod.featuredPriority ?? 10}
+                              onBlur={(e) => {
+                                const val = Number(e.target.value);
+                                if (
+                                  val > 0 &&
+                                  val !== prod.featuredPriority
+                                ) {
+                                  void handleUpdatePriority(prod, val);
+                                }
+                              }}
+                              title="Display Priority (1 = First)"
+                              className="w-14 h-8 px-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono text-center text-slate-900 dark:text-white"
+                            />
+
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditProduct(prod)}
+                              aria-label={`Edit ${prod.title}`}
+                              className="h-8 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 border bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>Edit</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteProduct(prod.id)}
+                              aria-label={`Delete ${prod.title}`}
+                              className="p-2 text-slate-400 hover:text-rose-600"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ============================================================
+                  TAB 5: ADD PRODUCT WITH AI (One-Photo AI Auto-Manager)
+                 ============================================================ */}
+              {activeTab === 'ai-product' && (
+                <form
+                  onSubmit={handleSaveProduct}
+                  className="p-5 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <Sparkles className="w-5 h-5 text-rose-600" />
+                        <span>
+                          {editingProductId
+                            ? 'Edit Store Product (Live Supabase)'
+                            : 'One-Photo AI Product Auto-Manager'}
+                        </span>
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {editingProductId
+                          ? 'Modify title, pricing, category, stock or photo and save directly to Supabase'
+                          : 'Upload 1 product photo & Gemini Vision auto-fills title, category, smart specs, MRP, selling price & QR discount %'}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <label className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Choose Photo</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={handlePhotoSelect}
+                          className="hidden"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={!imagePreview || analyzing}
+                        onClick={handleAiAnalyze}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>
+                          {analyzing ? 'Analyzing...' : 'Auto-Fill with AI'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {imagePreview && (
+                    <div className="flex items-center gap-4">
+                      <img
+                        src={imagePreview}
+                        alt="Product preview"
+                        className="w-24 h-24 rounded-2xl object-cover border border-slate-200 dark:border-slate-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setImagePreview('')}
+                        className="text-xs text-rose-600 font-semibold"
+                      >
+                        Remove Photo
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-3">
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Product Title (Hindi / English)
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={title}
+                        onChange={(e) => setTitle(e.target.value)}
+                        placeholder="e.g., Redmi Note 13 5G (8GB/128GB)"
+                        className="w-full h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Department
+                      </label>
+                      <select
+                        value={category}
+                        onChange={(e) =>
+                          setCategory(e.target.value as MainCategory)
+                        }
+                        className="w-full h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white"
+                      >
+                        {categoryTaxonomy.map((t) => (
+                          <option key={t.category} value={t.category}>
+                            {t.category}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Sub-Category
+                      </label>
+                      <select
+                        value={subcategory}
+                        onChange={(e) => setSubcategory(e.target.value)}
+                        className="w-full h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white"
+                      >
+                        {currentSubcategories.map((sub) => (
+                          <option key={sub} value={sub}>
+                            {sub}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        QR Card Discount % (5–25)
+                      </label>
+                      <input
+                        type="number"
+                        min={5}
+                        max={25}
+                        required
+                        value={qrDiscountPercent}
+                        onChange={(e) => setQrDiscountPercent(e.target.value)}
+                        className="w-full h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono text-slate-900 dark:text-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        MRP (₹)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        required
+                        value={mrp}
+                        onChange={(e) => setMrp(e.target.value)}
+                        className="w-full h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono text-slate-900 dark:text-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Selling Price (₹)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        required
+                        value={price}
+                        onChange={(e) => setPrice(e.target.value)}
+                        className="w-full h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono text-slate-900 dark:text-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Home Priority Order
+                      </label>
+                      <div className="flex items-center gap-2 h-10">
+                        <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer whitespace-nowrap">
+                          <input
+                            type="checkbox"
+                            checked={isFeatured}
+                            onChange={(e) => setIsFeatured(e.target.checked)}
+                            className="rounded text-rose-600"
+                          />
+                          <span>Pin to Top</span>
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={featuredPriority}
+                          onChange={(e) => setFeaturedPriority(e.target.value)}
+                          title="Display Order (1 = First)"
+                          className="w-16 h-10 px-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono text-center text-slate-900 dark:text-white"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-4 rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                    <div className="text-xs font-bold text-blue-700 dark:text-blue-400">
+                      Smart {category} Fields
+                    </div>
+                    <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                      {smartFields.map((field) => (
+                        <div key={field.key}>
+                          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                            {field.label}
+                          </label>
+                          <input
+                            type="text"
+                            value={attributes[field.key] || ''}
+                            onChange={(e) =>
+                              setAttributes((prev) => ({
+                                ...prev,
+                                [field.key]: e.target.value,
+                              }))
+                            }
+                            placeholder={field.placeholder}
+                            className="w-full h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Description
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={description}
+                        onChange={(e) => setDescription(e.target.value)}
+                        placeholder="Hinglish product summary..."
+                        className="w-full p-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-900 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Spec Bullets (one per line)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={specsText}
+                        onChange={(e) => setSpecsText(e.target.value)}
+                        placeholder="5000mAh Battery&#10;1 Year Warranty"
+                        className="w-full p-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-900 dark:text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={inStock}
+                        onChange={(e) => setInStock(e.target.checked)}
+                        className="rounded text-emerald-600"
+                      />
+                      <span>In Stock (Available for Customer Orders)</span>
+                    </label>
+                  </div>
+
+                  {productMsg && (
+                    <p className="text-xs font-semibold text-blue-700 dark:text-blue-400">
+                      {productMsg}
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="submit"
+                      disabled={savingProduct}
+                      className="min-h-[44px] px-6 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold inline-flex items-center gap-2"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>
+                        {savingProduct
+                          ? 'Saving...'
+                          : editingProductId
+                          ? 'Update Product in Supabase'
+                          : 'Save Product to Store'}
+                      </span>
+                    </button>
+                    {editingProductId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resetProductForm();
+                          setProductMsg('');
+                        }}
+                        className="min-h-[44px] px-4 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold"
+                      >
+                        Cancel Edit
+                      </button>
+                    )}
+                  </div>
+                </form>
+              )}
+            </div>
+
+            {/* EXACT 5-TAB ADMIN BOTTOM NAVIGATION BAR */}
+            <nav
+              aria-label="Admin Panel Navigation"
+              className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 px-1.5 py-1.5 grid grid-cols-5 gap-1 shrink-0"
+            >
+              {ADMIN_BOTTOM_TABS.map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`relative flex flex-col items-center justify-center py-1.5 px-1 rounded-xl text-center transition-colors ${
+                      isActive
+                        ? 'bg-rose-600 text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900'
+                    }`}
+                  >
+                    <div className="relative">
+                      <Icon className="w-4 h-4 sm:w-5 sm:h-5 mx-auto" />
+                      {typeof tab.badge === 'number' && tab.badge > 0 && (
+                        <span
+                          className={`absolute -top-1.5 -right-2.5 min-w-[15px] h-[15px] px-1 rounded-full text-[9px] font-bold flex items-center justify-center tabular-nums ${
+                            isActive
+                              ? 'bg-amber-400 text-slate-950'
+                              : 'bg-blue-700 text-white'
+                          }`}
+                        >
+                          {tab.badge}
+                        </span>
+                      )}
+                    </div>
+                    <span className="mt-1 text-[10px] sm:text-[11px] font-bold leading-tight line-clamp-1">
+                      {tab.label}
+                    </span>
+                  </button>
+                );
+              })}
+            </nav>
+          </>
+        )}
+      </div>
+
+      <InvoiceModal
+        order={invoiceOrder}
+        logoUrl={settings.logoUrl}
+        canEdit={Boolean(adminToken)}
+        adminToken={adminToken}
+        initialEditMode={invoiceEditMode}
+        autoPrint={invoiceAutoPrint}
+        onClose={() => {
+          setInvoiceOrder(null);
+          setInvoiceEditMode(false);
+          setInvoiceAutoPrint(false);
+        }}
+        onBillSaved={(updatedOrder) => {
+          setInvoiceOrder(updatedOrder);
+          void onRefreshData();
+        }}
+      />
+    </div>
+  );
+};

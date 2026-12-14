@@ -1,0 +1,6 @@
+{
+  "name": "Ravi Mobile & Electronic",
+  "description": "Mobile-first E-Commerce & QR Loyalty Storefront for Ravi Mobile & Electronic, Pondi Kala (Beohari), Shahdol, MP.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
