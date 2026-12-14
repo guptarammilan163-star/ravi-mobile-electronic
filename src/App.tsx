@@ -21,6 +21,10 @@ import { OrdersView } from './components/OrdersView.tsx';
 import { PoliciesModal } from './components/PoliciesModal.tsx';
 import { ProductDetailModal } from './components/ProductDetailModal.tsx';
 import { ProfileDrawer } from './components/ProfileDrawer.tsx';
+import {
+  OfflineIndicator,
+  PWAInstallBanner,
+} from './components/PWAInstallPrompt.tsx';
 import { QrScannerView } from './components/QrScannerView.tsx';
 import { WishlistDrawer } from './components/WishlistDrawer.tsx';
 import type { AppLanguage } from './lib/i18n.ts';
@@ -43,6 +47,22 @@ const DEFAULT_SETTINGS: StoreSettings = {
   offerTickerEnabled: true,
   logoUrl: '',
 };
+
+const ADMIN_LOCKOUT_STORAGE_KEY = 'rme_admin_lockout_until';
+
+function getActiveAdminLockoutUntil(): number {
+  try {
+    const raw = localStorage.getItem(ADMIN_LOCKOUT_STORAGE_KEY);
+    const until = Number(raw || 0);
+    if (until > Date.now()) {
+      return until;
+    }
+    if (raw) localStorage.removeItem(ADMIN_LOCKOUT_STORAGE_KEY);
+    return 0;
+  } catch {
+    return 0;
+  }
+}
 
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -114,7 +134,18 @@ export default function App() {
   const [wishlistOpen, setWishlistOpen] = useState(false);
   const [cartOpen, setCartOpen] = useState(false);
   const [policiesOpen, setPoliciesOpen] = useState(false);
-  const [adminOpen, setAdminOpen] = useState(false);
+  const [adminOpen, setAdminOpen] = useState<boolean>(() => {
+    try {
+      if (getActiveAdminLockoutUntil() > Date.now()) {
+        return false;
+      }
+      const params = new URLSearchParams(window.location.search);
+      const path = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+      return params.get('admin') === 'true' || path === '/admin';
+    } catch {
+      return false;
+    }
+  });
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [latestAlertOrder, setLatestAlertOrder] = useState<Order | null>(null);
 
@@ -494,6 +525,27 @@ export default function App() {
     (o) => o.status !== 'Delivered',
   ).length;
 
+  const handleSecretAdminTrigger = () => {
+    if (getActiveAdminLockoutUntil() > Date.now()) {
+      return;
+    }
+    setAdminOpen(true);
+  };
+
+  const handleAdminLockout = (untilTimestamp?: number) => {
+    const lockedUntil =
+      typeof untilTimestamp === 'number' && untilTimestamp > Date.now()
+        ? untilTimestamp
+        : Date.now() + 5 * 60 * 1000;
+    try {
+      localStorage.setItem(ADMIN_LOCKOUT_STORAGE_KEY, String(lockedUntil));
+    } catch {
+      // Ignore storage error
+    }
+    setAdminToken(null);
+    setAdminOpen(false);
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
       <Header
@@ -506,6 +558,7 @@ export default function App() {
         onOpenWishlist={() => setWishlistOpen(true)}
         onOpenCart={() => setCartOpen(true)}
         onLogoClick={() => setActiveTab('home')}
+        onSecretAdminTrigger={handleSecretAdminTrigger}
       />
 
       <OfferTicker
@@ -514,6 +567,8 @@ export default function App() {
         scheduleStart={settings.offerScheduleStart}
         scheduleEnd={settings.offerScheduleEnd}
       />
+
+      <PWAInstallBanner language={language} />
 
       <main>
         {activeTab === 'home' && (
@@ -585,6 +640,8 @@ export default function App() {
         )}
       </main>
 
+      <OfflineIndicator />
+
       {!adminOpen && !cartOpen && <FloatingAssistWidget language={language} />}
 
       <BottomNav
@@ -637,12 +694,10 @@ export default function App() {
         onChangeLanguage={setLanguage}
         logoUrl={settings.logoUrl}
         settings={settings}
-        isAdminLoggedIn={Boolean(adminToken)}
         onClose={() => setProfileOpen(false)}
         onLoginCustomer={(c) => setCustomer(c)}
         onLogoutCustomer={() => setCustomer(null)}
         onOpenPolicies={() => setPoliciesOpen(true)}
-        onOpenAdminPanel={() => setAdminOpen(true)}
       />
 
       <PoliciesModal
@@ -664,6 +719,7 @@ export default function App() {
         onAuthSuccess={(token) => {
           setAdminToken(token);
         }}
+        onLockout={handleAdminLockout}
         onLogout={() => {
           setAdminToken(null);
           setLatestAlertOrder(null);

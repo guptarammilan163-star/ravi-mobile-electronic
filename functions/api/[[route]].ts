@@ -3,6 +3,7 @@ import {
   DEFAULT_CATEGORY_TAXONOMY,
   DEFAULT_LOYALTY_TIERS,
   DEFAULT_REPAIR_BANNER_SETTINGS,
+  DEFAULT_REPAIR_PARTS,
   ORDER_STATUS_STEPS,
   getLoyaltyTierInfo,
   type CategoryTaxonomy,
@@ -27,6 +28,7 @@ import {
   mapProductRow,
   mapSettingsRow,
   sanitizeCategory,
+  type AdminLockoutMeta,
   type CustomerExtraMeta,
   type PendingOtpMeta,
   type ProductExtraMeta,
@@ -41,6 +43,7 @@ export interface CloudflareEnv {
   VITE_SUPABASE_ANON_KEY?: string;
   GEMINI_API_KEY?: string;
   ADMIN_PIN?: string;
+  ADMIN_PASSCODE?: string;
   ADMIN_SESSION_SECRET?: string;
   OTP_SECRET?: string;
 }
@@ -61,6 +64,7 @@ interface EdgeStoreState {
   orders: Order[];
   offlineSales: OfflineSale[];
   adminPinHash: string | null;
+  adminLockout: AdminLockoutMeta;
   nextCustomerNumber: number;
   nextOrderNumber: number;
   customerExtras: Record<string, CustomerExtraMeta>;
@@ -70,6 +74,109 @@ interface EdgeStoreState {
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+class ApiError extends Error {
+  status: number;
+  code?: string;
+  hint?: string;
+
+  constructor(message: string, status = 500, code?: string, hint?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.hint = hint;
+  }
+}
+
+interface ExtractedError {
+  status: number;
+  error: string;
+  code?: string;
+  hint?: string;
+}
+
+function extractEdgeError(err: unknown): ExtractedError {
+  if (err instanceof ApiError) {
+    return {
+      status: err.status,
+      error: err.message,
+      ...(err.code ? { code: err.code } : {}),
+      ...(err.hint ? { hint: err.hint } : {}),
+    };
+  }
+
+  if (err && typeof err === 'object') {
+    const obj = err as Record<string, unknown>;
+    const rawMsg =
+      typeof obj.message === 'string' && obj.message.trim()
+        ? obj.message.trim()
+        : err instanceof Error && err.message
+        ? err.message
+        : '';
+    const code = typeof obj.code === 'string' && obj.code.trim() ? obj.code.trim() : undefined;
+    const details =
+      typeof obj.details === 'string' && obj.details.trim() ? obj.details.trim() : '';
+    const rawHint =
+      typeof obj.hint === 'string' && obj.hint.trim() ? obj.hint.trim() : '';
+
+    if (rawMsg || code) {
+      let friendly = rawMsg || `Database error (${code})`;
+      let hint = rawHint || undefined;
+
+      if (code === '42P01') {
+        friendly = `Required Supabase table is missing (${rawMsg}).`;
+        hint = hint || 'Ensure tables store_settings, products, service_pincodes, customers, and orders exist in Supabase.';
+      } else if (code === '42703' || code === 'PGRST204') {
+        friendly = `Supabase table column mismatch (${rawMsg}).`;
+        hint = hint || 'Verify all required columns exist in your Supabase table schema.';
+      } else if (code === '42501') {
+        friendly = `Supabase permission/RLS blocked this operation (${rawMsg}).`;
+        hint = hint || 'Set SUPABASE_SERVICE_ROLE_KEY in Cloudflare Pages environment variables or update RLS policies.';
+      } else if (code === '23505') {
+        friendly = `Duplicate record conflict (${details || rawMsg}).`;
+      } else if (code === 'PGRST301' || /invalid api key|jwt/i.test(rawMsg)) {
+        friendly = `Invalid Supabase API key or JWT (${rawMsg}).`;
+        hint = hint || 'Verify SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY in Cloudflare Pages environment variables.';
+      } else if (details && !friendly.includes(details)) {
+        friendly = `${friendly} (${details})`;
+      }
+
+      return {
+        status: 500,
+        error: friendly,
+        ...(code ? { code } : {}),
+        ...(hint ? { hint } : {}),
+      };
+    }
+  }
+
+  if (typeof err === 'string' && err.trim()) {
+    return { status: 500, error: err.trim() };
+  }
+
+  return {
+    status: 500,
+    error: 'Unexpected backend error occurred while processing the request.',
+  };
+}
+
+function throwSupabaseError(contextLabel: string, error: unknown): never {
+  const extracted = extractEdgeError(error);
+  throw new ApiError(
+    `${contextLabel}: ${extracted.error}`,
+    500,
+    extracted.code,
+    extracted.hint,
+  );
+}
+
+function cloneDefaultRepairBanner() {
+  return {
+    ...DEFAULT_REPAIR_BANNER_SETTINGS,
+    parts: DEFAULT_REPAIR_PARTS.map((p) => ({ ...p })),
+  };
+}
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -144,6 +251,10 @@ function generateRandomOtp4(): string {
   return String(1000 + (val % 9000));
 }
 
+function generateRandomDigits4(): string {
+  return generateRandomOtp4();
+}
+
 async function resolveSigningSecret(env: CloudflareEnv): Promise<string> {
   const explicit = env.ADMIN_SESSION_SECRET?.trim() || env.OTP_SECRET?.trim();
   if (explicit) return explicit;
@@ -151,14 +262,18 @@ async function resolveSigningSecret(env: CloudflareEnv): Promise<string> {
     env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '',
     env.GEMINI_API_KEY?.trim() || '',
     env.ADMIN_PIN?.trim() || '',
+    env.ADMIN_PASSCODE?.trim() || '',
     env.SUPABASE_URL?.trim() || env.VITE_SUPABASE_URL?.trim() || '',
     env.SUPABASE_ANON_KEY?.trim() || env.VITE_SUPABASE_ANON_KEY?.trim() || '',
   ]
     .filter(Boolean)
     .join('|');
   if (!seedMaterial) {
-    throw new Error(
-      'Missing environment configuration (ADMIN_SESSION_SECRET / SUPABASE_URL).',
+    throw new ApiError(
+      'Missing environment configuration in Cloudflare Pages: configure SUPABASE_URL, SUPABASE_ANON_KEY (or SUPABASE_SERVICE_ROLE_KEY), and OTP_SECRET / ADMIN_SESSION_SECRET.',
+      500,
+      'MISSING_ENV',
+      'Go to Cloudflare Pages -> Settings -> Environment variables and add SUPABASE_URL and SUPABASE_ANON_KEY (or SUPABASE_SERVICE_ROLE_KEY).',
     );
   }
   const digest = await crypto.subtle.digest(
@@ -193,6 +308,137 @@ async function hashCustomerOtp(
   otp: string,
 ): Promise<string> {
   return hmacSha256Hex(secret, `${mobile}:${otp}`);
+}
+
+async function createOtpChallengeToken(
+  secret: string,
+  mobile: string,
+  otp: string,
+): Promise<{ token: string; digest: string; issuedAt: number; expiresAt: number }> {
+  const issuedAt = Date.now();
+  const expiresAt = issuedAt + 5 * 60 * 1000;
+  const nonce = generateRandomHex(8);
+  const digest = await hashCustomerOtp(secret, `${mobile}:${nonce}`, otp);
+  const payloadBytes = textEncoder.encode(
+    JSON.stringify({
+      scope: 'customer-otp',
+      mobile,
+      nonce,
+      digest,
+      iat: issuedAt,
+      exp: expiresAt,
+    }),
+  );
+  const payload = base64UrlEncode(payloadBytes);
+  const key = await importHmacKey(secret, ['sign']);
+  const sigBuf = await crypto.subtle.sign('HMAC', key, textEncoder.encode(payload));
+  const sig = base64UrlEncode(new Uint8Array(sigBuf));
+  return {
+    token: `${payload}.${sig}`,
+    digest,
+    issuedAt,
+    expiresAt,
+  };
+}
+
+async function verifyOtpChallengeToken(
+  secret: string,
+  token: string,
+  mobile: string,
+  otp: string,
+): Promise<{ status: 'valid' | 'wrong_otp' | 'expired' | 'invalid' }> {
+  const parts = token.split('.');
+  if (parts.length !== 2) return { status: 'invalid' };
+  const [payload, sig] = parts;
+  try {
+    const key = await importHmacKey(secret, ['verify']);
+    const sigBytes = base64UrlDecode(sig);
+    const validSig = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      sigBytes as BufferSource,
+      textEncoder.encode(payload),
+    );
+    if (!validSig) return { status: 'invalid' };
+    const parsed = JSON.parse(textDecoder.decode(base64UrlDecode(payload))) as {
+      scope?: string;
+      mobile?: string;
+      nonce?: string;
+      digest?: string;
+      exp?: number;
+    };
+    if (
+      parsed.scope !== 'customer-otp' ||
+      parsed.mobile !== mobile ||
+      typeof parsed.nonce !== 'string' ||
+      typeof parsed.digest !== 'string' ||
+      typeof parsed.exp !== 'number'
+    ) {
+      return { status: 'invalid' };
+    }
+    if (Date.now() > parsed.exp) {
+      return { status: 'expired' };
+    }
+    const candidateDigest = await hashCustomerOtp(
+      secret,
+      `${mobile}:${parsed.nonce}`,
+      otp,
+    );
+    if (!timingSafeEqualStrings(candidateDigest, parsed.digest)) {
+      return { status: 'wrong_otp' };
+    }
+    return { status: 'valid' };
+  } catch {
+    return { status: 'invalid' };
+  }
+}
+
+const isolateOtpTracker = new Map<
+  string,
+  { lastSentAt: number; attempts: number; lockedUntil: number }
+>();
+
+async function createPasscodeToken(secret: string): Promise<string> {
+  const exp = Date.now() + 1000 * 60 * 5;
+  const payloadBytes = textEncoder.encode(
+    JSON.stringify({ scope: 'admin-step1', exp }),
+  );
+  const payload = base64UrlEncode(payloadBytes);
+  const key = await importHmacKey(secret, ['sign']);
+  const sigBuf = await crypto.subtle.sign('HMAC', key, textEncoder.encode(payload));
+  const sig = base64UrlEncode(new Uint8Array(sigBuf));
+  return `${payload}.${sig}`;
+}
+
+async function verifyPasscodeToken(
+  secret: string,
+  token: string,
+): Promise<boolean> {
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  try {
+    const key = await importHmacKey(secret, ['verify']);
+    const sigBytes = base64UrlDecode(sig);
+    const validSig = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      sigBytes as BufferSource,
+      textEncoder.encode(payload),
+    );
+    if (!validSig) return false;
+    const parsed = JSON.parse(textDecoder.decode(base64UrlDecode(payload))) as {
+      scope?: string;
+      exp?: number;
+    };
+    return (
+      parsed.scope === 'admin-step1' &&
+      typeof parsed.exp === 'number' &&
+      parsed.exp > Date.now()
+    );
+  } catch {
+    return false;
+  }
 }
 
 async function createAdminToken(secret: string): Promise<string> {
@@ -313,10 +559,42 @@ function getSupabaseClient(env: CloudflareEnv): SupabaseClient {
     ''
   ).trim();
   if (!url || !key) {
-    throw new Error('SUPABASE_URL and SUPABASE_ANON_KEY must be set in Cloudflare Pages environment.');
+    const missing: string[] = [];
+    if (!url) missing.push('SUPABASE_URL (or VITE_SUPABASE_URL)');
+    if (!key) {
+      missing.push(
+        'SUPABASE_SERVICE_ROLE_KEY or SUPABASE_ANON_KEY (or VITE_SUPABASE_ANON_KEY)',
+      );
+    }
+    throw new ApiError(
+      `Missing Supabase configuration in Cloudflare Pages environment: ${missing.join(' and ')}.`,
+      500,
+      'MISSING_SUPABASE_ENV',
+      'Add these variables in Cloudflare Pages -> Settings -> Environment variables and redeploy.',
+    );
+  }
+  try {
+    const parsedUrl = new URL(url);
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+      throw new Error('Invalid protocol');
+    }
+  } catch {
+    throw new ApiError(
+      `Invalid SUPABASE_URL configured ("${url.slice(0, 40)}"). Expected an https://...supabase.co URL.`,
+      500,
+      'INVALID_SUPABASE_URL',
+    );
   }
   return createClient(url, key, {
-    auth: { persistSession: false, autoRefreshToken: false },
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+    global: {
+      fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+        globalThis.fetch(input, init),
+    },
   });
 }
 
@@ -329,8 +607,7 @@ function buildMetaJson(db: EdgeStoreState): StoreSettingsMetaJson {
     }
   }
   return {
-    repairBanner:
-      db.settings.repairBanner ?? structuredClone(DEFAULT_REPAIR_BANNER_SETTINGS),
+    repairBanner: db.settings.repairBanner ?? cloneDefaultRepairBanner(),
     offerScheduleStart: db.settings.offerScheduleStart || '',
     offerScheduleEnd: db.settings.offerScheduleEnd || '',
     referralRewardType:
@@ -339,9 +616,10 @@ function buildMetaJson(db: EdgeStoreState): StoreSettingsMetaJson {
     loyaltyTiers:
       db.settings.loyaltyTiers && db.settings.loyaltyTiers.length > 0
         ? db.settings.loyaltyTiers
-        : structuredClone(DEFAULT_LOYALTY_TIERS),
+        : DEFAULT_LOYALTY_TIERS.map((t) => ({ ...t })),
     categoryTaxonomy: db.categoryTaxonomy,
     adminPinHash: db.adminPinHash,
+    adminLockout: db.adminLockout,
     offlineSales: db.offlineSales,
     nextCustomerNumber: db.nextCustomerNumber,
     nextOrderNumber: db.nextOrderNumber,
@@ -368,7 +646,7 @@ async function saveEdgeSettings(
     },
     { onConflict: 'id' },
   );
-  if (error) throw error;
+  if (error) throwSupabaseError('Failed saving store_settings', error);
 }
 
 async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
@@ -381,11 +659,11 @@ async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
     sb.from('orders').select('*').order('created_at', { ascending: false }),
   ]);
 
-  if (settingsRes.error) throw settingsRes.error;
-  if (prodRes.error) throw prodRes.error;
-  if (pinRes.error) throw pinRes.error;
-  if (custRes.error) throw custRes.error;
-  if (ordRes.error) throw ordRes.error;
+  if (settingsRes.error) throwSupabaseError('Supabase read store_settings', settingsRes.error);
+  if (prodRes.error) throwSupabaseError('Supabase read products', prodRes.error);
+  if (pinRes.error) throwSupabaseError('Supabase read service_pincodes', pinRes.error);
+  if (custRes.error) throwSupabaseError('Supabase read customers', custRes.error);
+  if (ordRes.error) throwSupabaseError('Supabase read orders', ordRes.error);
 
   const { settings, meta } = mapSettingsRow(
     (settingsRes.data as Record<string, unknown> | null) ?? undefined,
@@ -467,7 +745,12 @@ async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
       const existing = meta.categoryTaxonomy?.find(
         (c) => c.category === defCat.category,
       );
-      if (!existing) return structuredClone(defCat);
+      if (!existing) {
+        return {
+          category: defCat.category,
+          subcategories: [...defCat.subcategories],
+        };
+      }
       const mergedSubs = [...existing.subcategories];
       for (const sub of defCat.subcategories) {
         if (!mergedSubs.includes(sub)) mergedSubs.push(sub);
@@ -485,6 +768,7 @@ async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
     orders,
     offlineSales: meta.offlineSales ?? [],
     adminPinHash: meta.adminPinHash ?? null,
+    adminLockout: meta.adminLockout ?? { attempts: 0, lockedUntil: 0 },
     nextCustomerNumber: Math.max(
       meta.nextCustomerNumber ?? 1001,
       1001 + customers.length,
@@ -956,12 +1240,13 @@ function sanitizeImageDataUrl(dataUrl: string): string {
 }
 
 export async function onRequest(context: PagesEventContext): Promise<Response> {
-  const { request, env } = context;
-  const url = new URL(request.url);
-  const method = request.method.toUpperCase();
-  const pathname = url.pathname.replace(/\/+$/, '') || '/';
+  const env: CloudflareEnv = (context?.env ?? {}) as CloudflareEnv;
+  const request = context.request;
 
   try {
+    const url = new URL(request.url);
+    const method = request.method.toUpperCase();
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
     // 1. SSE Event Stream stub (Supabase Realtime handles live sync on Cloudflare)
     if (method === 'GET' && pathname === '/api/events') {
       const stream = new ReadableStream({
@@ -1203,11 +1488,13 @@ Guidelines:
         );
       }
 
-      const db = await loadEdgeStore(env);
+      const sb = getSupabaseClient(env);
+      const secret = await resolveSigningSecret(env);
       const now = Date.now();
-      const existingOtp = db.pendingOtps[mobile];
-      if (existingOtp && now - existingOtp.lastSentAt < 50_000) {
-        const waitSec = Math.ceil((50_000 - (now - existingOtp.lastSentAt)) / 1000);
+
+      const isolateEntry = isolateOtpTracker.get(mobile);
+      if (isolateEntry && now - isolateEntry.lastSentAt < 50_000) {
+        const waitSec = Math.ceil((50_000 - (now - isolateEntry.lastSentAt)) / 1000);
         return jsonResponse(
           {
             error: `Please wait ${waitSec}s before requesting another OTP.`,
@@ -1217,8 +1504,16 @@ Guidelines:
         );
       }
 
-      const existingCustomer = db.customers.find((c) => c.mobile === mobile);
-      if (existingCustomer && existingCustomer.isActive === false) {
+      const { data: existingRow, error: lookupErr } = await sb
+        .from('customers')
+        .select('id, name, phone, unique_qr_id, referral_code, is_blocked')
+        .eq('phone', mobile)
+        .maybeSingle();
+      if (lookupErr) {
+        throwSupabaseError('Failed checking customer mobile in Supabase', lookupErr);
+      }
+
+      if (existingRow && existingRow.is_blocked === true) {
         return jsonResponse(
           {
             error:
@@ -1228,23 +1523,79 @@ Guidelines:
         );
       }
 
-      const secret = await resolveSigningSecret(env);
       const otp = generateRandomOtp4();
-      const digest = await hashCustomerOtp(secret, mobile, otp);
-      db.pendingOtps[mobile] = {
-        digest,
-        expiresAt: now + 5 * 60 * 1000,
-        attempts: 0,
+      const challenge = await createOtpChallengeToken(secret, mobile, otp);
+
+      isolateOtpTracker.set(mobile, {
         lastSentAt: now,
-      };
-      await saveEdgeSettings(env, db);
+        attempts: 0,
+        lockedUntil: 0,
+      });
+
+      // Best-effort non-fatal persistence in store_settings.pendingOtps
+      try {
+        const { data: settingsRow } = await sb
+          .from('store_settings')
+          .select('*')
+          .eq('id', 1)
+          .maybeSingle();
+        if (settingsRow) {
+          const { settings, meta } = mapSettingsRow(
+            settingsRow as Record<string, unknown>,
+          );
+          const pendingOtps: Record<string, PendingOtpMeta> = {
+            ...(meta.pendingOtps ?? {}),
+          };
+          const existingDbOtp = pendingOtps[mobile];
+          if (existingDbOtp && now - existingDbOtp.lastSentAt < 50_000) {
+            const waitSec = Math.ceil(
+              (50_000 - (now - existingDbOtp.lastSentAt)) / 1000,
+            );
+            return jsonResponse(
+              {
+                error: `Please wait ${waitSec}s before requesting another OTP.`,
+                retryAfterSeconds: waitSec,
+              },
+              429,
+            );
+          }
+          const legacyDigest = await hashCustomerOtp(secret, mobile, otp);
+          pendingOtps[mobile] = {
+            digest: legacyDigest,
+            expiresAt: challenge.expiresAt,
+            attempts: 0,
+            lastSentAt: now,
+          };
+          for (const [k, v] of Object.entries(pendingOtps)) {
+            if (!v || v.expiresAt <= now - 60_000) delete pendingOtps[k];
+          }
+          await sb.from('store_settings').upsert(
+            {
+              id: 1,
+              marquee_text: settings.offerTickerText,
+              marquee_active: settings.offerTickerEnabled,
+              hero_banner_url: settings.heroBannerUrl || null,
+              logo_url: settings.logoUrl || null,
+              referral_reward_amount: settings.referralRewardReferrer ?? 100,
+              repairing_items: {
+                ...meta,
+                pendingOtps,
+              },
+            },
+            { onConflict: 'id' },
+          );
+        }
+      } catch {
+        // Non-fatal: stateless HMAC otpToken handles verification cleanly even if store_settings is read-only
+      }
 
       return jsonResponse({
         ok: true,
         cooldownSeconds: 60,
         expiresInSeconds: 300,
-        isExisting: Boolean(existingCustomer),
+        isExisting: Boolean(existingRow),
         whatsappOtpCode: otp,
+        otpToken: challenge.token,
       });
     }
 
@@ -1254,9 +1605,11 @@ Guidelines:
       const name = String(body.name || '').trim();
       const mobile = String(body.mobile || '').replace(/\D/g, '');
       const otp = String(body.otp || '').replace(/\D/g, '');
+      const otpToken = String(body.otpToken || '').trim();
       const referralInput = String(body.referralCode || '')
         .trim()
-        .toUpperCase();
+        .toUpperCase()
+        .replace(/[^A-Z0-9-]/g, '');
 
       if (!name || name.length < 2) {
         return jsonResponse({ error: 'Please enter your full name.' }, 400);
@@ -1274,47 +1627,184 @@ Guidelines:
         return jsonResponse({ error: 'Please enter the 4-digit OTP.' }, 400);
       }
 
-      const db = await loadEdgeStore(env);
-      const otpEntry = db.pendingOtps[mobile];
-      if (!otpEntry || Date.now() > otpEntry.expiresAt) {
-        delete db.pendingOtps[mobile];
-        await saveEdgeSettings(env, db);
-        return jsonResponse(
-          {
-            error: 'OTP has expired. Please tap "Resend OTP" to get a new code.',
-          },
-          400,
-        );
-      }
+      const sb = getSupabaseClient(env);
+      const secret = await resolveSigningSecret(env);
+      const now = Date.now();
 
-      if (otpEntry.attempts >= 5) {
-        delete db.pendingOtps[mobile];
-        await saveEdgeSettings(env, db);
+      const isolateEntry = isolateOtpTracker.get(mobile);
+      if (isolateEntry && isolateEntry.lockedUntil > now) {
         return jsonResponse(
           { error: 'Too many wrong OTP attempts. Please request a new OTP.' },
           429,
         );
       }
 
-      const secret = await resolveSigningSecret(env);
-      const candidateDigest = await hashCustomerOtp(secret, mobile, otp);
-      if (!timingSafeEqualStrings(candidateDigest, otpEntry.digest)) {
-        otpEntry.attempts += 1;
-        await saveEdgeSettings(env, db);
+      // Read optional store_settings (non-fatal if missing/restricted)
+      let settingsRow: Record<string, unknown> | null = null;
+      try {
+        const res = await sb
+          .from('store_settings')
+          .select('*')
+          .eq('id', 1)
+          .maybeSingle();
+        if (!res.error && res.data) {
+          settingsRow = res.data as Record<string, unknown>;
+        }
+      } catch {
+        settingsRow = null;
+      }
+
+      const mappedSettings = mapSettingsRow(settingsRow ?? undefined);
+      const meta = { ...mappedSettings.meta };
+      const pendingOtps: Record<string, PendingOtpMeta> = {
+        ...(meta.pendingOtps ?? {}),
+      };
+      const dbOtpEntry = pendingOtps[mobile];
+
+      if (dbOtpEntry && dbOtpEntry.attempts >= 5) {
+        delete pendingOtps[mobile];
+        try {
+          if (settingsRow) {
+            await sb
+              .from('store_settings')
+              .update({ repairing_items: { ...meta, pendingOtps } })
+              .eq('id', 1);
+          }
+        } catch {
+          // ignore
+        }
         return jsonResponse(
-          {
-            error: `Incorrect 4-digit OTP. (${Math.max(0, 5 - otpEntry.attempts)} attempts left)`,
-          },
-          400,
+          { error: 'Too many wrong OTP attempts. Please request a new OTP.' },
+          429,
         );
       }
 
-      delete db.pendingOtps[mobile];
+      let otpVerified = false;
+      if (otpToken) {
+        const tokenCheck = await verifyOtpChallengeToken(
+          secret,
+          otpToken,
+          mobile,
+          otp,
+        );
+        if (tokenCheck.status === 'expired') {
+          return jsonResponse(
+            {
+              error: 'OTP has expired. Please tap "Resend OTP" to get a new code.',
+            },
+            400,
+          );
+        }
+        if (tokenCheck.status === 'wrong_otp') {
+          const nextAttempts = (isolateEntry?.attempts ?? 0) + 1;
+          if (nextAttempts >= 5) {
+            isolateOtpTracker.set(mobile, {
+              lastSentAt: isolateEntry?.lastSentAt ?? 0,
+              attempts: 0,
+              lockedUntil: now + 5 * 60 * 1000,
+            });
+            return jsonResponse(
+              { error: 'Too many wrong OTP attempts. Please request a new OTP.' },
+              429,
+            );
+          }
+          isolateOtpTracker.set(mobile, {
+            lastSentAt: isolateEntry?.lastSentAt ?? 0,
+            attempts: nextAttempts,
+            lockedUntil: 0,
+          });
+          if (dbOtpEntry && settingsRow) {
+            dbOtpEntry.attempts += 1;
+            try {
+              await sb
+                .from('store_settings')
+                .update({ repairing_items: { ...meta, pendingOtps } })
+                .eq('id', 1);
+            } catch {
+              // ignore
+            }
+          }
+          return jsonResponse(
+            {
+              error: `Incorrect 4-digit OTP. (${Math.max(0, 5 - nextAttempts)} attempts left)`,
+            },
+            400,
+          );
+        }
+        if (tokenCheck.status === 'valid') {
+          otpVerified = true;
+        }
+      }
 
-      const existingCustomer = db.customers.find((c) => c.mobile === mobile);
-      if (existingCustomer) {
-        if (existingCustomer.isActive === false) {
-          await saveEdgeSettings(env, db);
+      if (!otpVerified) {
+        if (!dbOtpEntry || now > dbOtpEntry.expiresAt) {
+          return jsonResponse(
+            {
+              error: 'OTP has expired. Please tap "Resend OTP" to get a new code.',
+            },
+            400,
+          );
+        }
+        const candidateDigest = await hashCustomerOtp(secret, mobile, otp);
+        if (!timingSafeEqualStrings(candidateDigest, dbOtpEntry.digest)) {
+          dbOtpEntry.attempts += 1;
+          try {
+            if (settingsRow) {
+              await sb
+                .from('store_settings')
+                .update({ repairing_items: { ...meta, pendingOtps } })
+                .eq('id', 1);
+            }
+          } catch {
+            // ignore
+          }
+          return jsonResponse(
+            {
+              error: `Incorrect 4-digit OTP. (${Math.max(0, 5 - dbOtpEntry.attempts)} attempts left)`,
+            },
+            400,
+          );
+        }
+      }
+
+      isolateOtpTracker.delete(mobile);
+      delete pendingOtps[mobile];
+
+      const customerExtras: Record<string, CustomerExtraMeta> = {
+        ...(meta.customerExtras ?? {}),
+      };
+
+      const persistCustomerMetaBestEffort = async () => {
+        if (!settingsRow) return;
+        try {
+          await sb
+            .from('store_settings')
+            .update({
+              repairing_items: {
+                ...meta,
+                pendingOtps,
+                customerExtras,
+              },
+            })
+            .eq('id', 1);
+        } catch {
+          // Non-fatal: core customer record in `customers` table is already saved
+        }
+      };
+
+      const { data: existingRow, error: custLookupErr } = await sb
+        .from('customers')
+        .select('*')
+        .eq('phone', mobile)
+        .maybeSingle();
+      if (custLookupErr) {
+        throwSupabaseError('Failed reading customers table', custLookupErr);
+      }
+
+      if (existingRow) {
+        const rowObj = existingRow as Record<string, unknown>;
+        if (rowObj.is_blocked === true) {
+          await persistCustomerMetaBestEffort();
           return jsonResponse(
             {
               error:
@@ -1323,69 +1813,184 @@ Guidelines:
             403,
           );
         }
-        existingCustomer.name = name || existingCustomer.name;
-        if (!existingCustomer.qrId) {
-          existingCustomer.qrId = generateUniqueQrId(db.customers);
+
+        const existingId = String(rowObj.id);
+        const ensuredQrId =
+          typeof rowObj.unique_qr_id === 'string' && rowObj.unique_qr_id.trim()
+            ? rowObj.unique_qr_id.trim()
+            : `RME-${generateRandomDigits4()}`;
+        const ensuredReferral =
+          typeof rowObj.referral_code === 'string' && rowObj.referral_code.trim()
+            ? rowObj.referral_code.trim()
+            : `RAVI${generateRandomDigits4()}`;
+
+        const { data: updatedRow, error: updErr } = await sb
+          .from('customers')
+          .update({
+            name: name || String(rowObj.name || 'Customer'),
+            unique_qr_id: ensuredQrId,
+            referral_code: ensuredReferral,
+          })
+          .eq('id', existingId)
+          .select('*')
+          .single();
+        if (updErr) {
+          throwSupabaseError('Failed updating existing customer', updErr);
         }
-        if (!existingCustomer.referralCode) {
-          existingCustomer.referralCode = generateUniqueReferralCode(db.customers);
-        }
-        const saved = await upsertEdgeCustomer(env, existingCustomer, db);
-        return jsonResponse({ customer: saved, isNew: false });
+
+        const existingExtra = customerExtras[existingId];
+        customerExtras[existingId] = {
+          qrId: ensuredQrId,
+          points: existingExtra?.points ?? 50,
+          totalSavings: existingExtra?.totalSavings ?? 0,
+        };
+        await persistCustomerMetaBestEffort();
+
+        return jsonResponse({
+          customer: mapCustomerRow(
+            updatedRow as Record<string, unknown>,
+            customerExtras[existingId],
+          ),
+          isNew: false,
+        });
       }
 
-      const qrId = generateUniqueQrId(db.customers);
-      const referralCode = generateUniqueReferralCode(db.customers);
-      db.nextCustomerNumber += 1;
-
+      // New Customer Registration
       const rewardType =
-        db.settings.referralRewardType === 'wallet' ? 'wallet' : 'points';
+        mappedSettings.settings.referralRewardType === 'wallet'
+          ? 'wallet'
+          : 'points';
       const referrerAmt = Math.max(
         0,
-        Math.round(db.settings.referralRewardReferrer ?? 100),
+        Math.round(mappedSettings.settings.referralRewardReferrer ?? 100),
       );
       const friendAmt = Math.max(
         0,
-        Math.round(db.settings.referralRewardFriend ?? 50),
+        Math.round(mappedSettings.settings.referralRewardFriend ?? 50),
       );
 
       let bonusPoints = 50;
       let bonusWallet = 0;
       let referredBy: string | undefined;
+
       if (referralInput) {
-        const referrer = db.customers.find(
-          (c) => c.referralCode === referralInput || c.qrId === referralInput,
-        );
-        if (referrer) {
+        let referrerRow: Record<string, unknown> | null = null;
+        const { data: byRef } = await sb
+          .from('customers')
+          .select('*')
+          .eq('referral_code', referralInput)
+          .maybeSingle();
+        if (byRef) {
+          referrerRow = byRef as Record<string, unknown>;
+        } else {
+          const { data: byQr } = await sb
+            .from('customers')
+            .select('*')
+            .eq('unique_qr_id', referralInput)
+            .maybeSingle();
+          if (byQr) referrerRow = byQr as Record<string, unknown>;
+        }
+
+        if (referrerRow) {
+          const refId = String(referrerRow.id);
+          const refExtra = customerExtras[refId] ?? {
+            qrId: String(referrerRow.unique_qr_id || ''),
+            points: 50,
+            totalSavings: 0,
+          };
           if (rewardType === 'wallet') {
-            referrer.walletBalance = (referrer.walletBalance || 0) + referrerAmt;
+            const nextWallet =
+              Math.max(0, Math.round(Number(referrerRow.wallet_balance) || 0)) +
+              referrerAmt;
+            await sb
+              .from('customers')
+              .update({ wallet_balance: nextWallet })
+              .eq('id', refId);
             bonusWallet += friendAmt;
           } else {
-            referrer.points += referrerAmt;
+            refExtra.points += referrerAmt;
             bonusPoints += friendAmt;
           }
-          referredBy = referrer.referralCode;
-          await upsertEdgeCustomer(env, referrer, db);
+          customerExtras[refId] = refExtra;
+          referredBy = String(referrerRow.referral_code || referralInput);
         }
       }
 
-      const newCustomer: Customer = {
-        id: crypto.randomUUID(),
-        name,
-        mobile,
-        qrId,
-        referralCode,
-        referredBy,
-        points: bonusPoints,
-        walletBalance: bonusWallet,
-        tierPercent: 5,
-        visitsCount: 0,
-        totalSavings: 0,
-        isActive: true,
-        createdAt: new Date().toISOString(),
-      };
-      const savedNew = await upsertEdgeCustomer(env, newCustomer, db);
-      return jsonResponse({ customer: savedNew, isNew: true }, 201);
+      let insertedRow: Record<string, unknown> | null = null;
+      let lastInsertErr: unknown = null;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const newId = crypto.randomUUID();
+        const uniqueQrId = `RME-${generateRandomDigits4()}`;
+        const referralCode = `RAVI${generateRandomDigits4()}`;
+
+        const { data: created, error: insertErr } = await sb
+          .from('customers')
+          .insert({
+            id: newId,
+            name,
+            phone: mobile,
+            unique_qr_id: uniqueQrId,
+            referral_code: referralCode,
+            referred_by: referredBy ?? null,
+            wallet_balance: bonusWallet,
+            custom_discount_percent: 5,
+            total_visits: 0,
+            is_blocked: false,
+            created_at: new Date().toISOString(),
+          })
+          .select('*')
+          .single();
+
+        if (!insertErr && created) {
+          insertedRow = created as Record<string, unknown>;
+          customerExtras[newId] = {
+            qrId: uniqueQrId,
+            points: bonusPoints,
+            totalSavings: 0,
+          };
+          break;
+        }
+
+        lastInsertErr = insertErr;
+        const errCode = insertErr?.code;
+        if (errCode === '23505') {
+          // Check if phone already exists (concurrent login/register)
+          const { data: raceRow } = await sb
+            .from('customers')
+            .select('*')
+            .eq('phone', mobile)
+            .maybeSingle();
+          if (raceRow) {
+            await persistCustomerMetaBestEffort();
+            const rId = String((raceRow as Record<string, unknown>).id);
+            return jsonResponse({
+              customer: mapCustomerRow(
+                raceRow as Record<string, unknown>,
+                customerExtras[rId],
+              ),
+              isNew: false,
+            });
+          }
+          continue; // Retry with fresh unique_qr_id / referral_code
+        }
+        break;
+      }
+
+      if (!insertedRow) {
+        throwSupabaseError('Failed creating customer in Supabase', lastInsertErr);
+      }
+
+      await persistCustomerMetaBestEffort();
+
+      const savedId = String(insertedRow.id);
+      return jsonResponse(
+        {
+          customer: mapCustomerRow(insertedRow, customerExtras[savedId]),
+          isNew: true,
+        },
+        201,
+      );
     }
 
     // 9. Customer Lookup by QR ID / Mobile
@@ -1636,16 +2241,106 @@ Guidelines:
       );
     }
 
-    // 11. Admin Login
+    // 11a. Admin Auth Step 1: Secret Passcode Verification
+    if (method === 'POST' && pathname === '/api/admin/verify-passcode') {
+      const body = await readJsonBody(request);
+      const passcode = String(body.passcode || '').trim();
+      if (!passcode) {
+        return jsonResponse(
+          { error: 'Please enter the Security Passcode.' },
+          400,
+        );
+      }
+
+      const db = await loadEdgeStore(env);
+      const now = Date.now();
+      if (db.adminLockout.lockedUntil > now) {
+        const minsLeft = Math.max(
+          1,
+          Math.ceil((db.adminLockout.lockedUntil - now) / 60000),
+        );
+        return jsonResponse(
+          {
+            error: `Too many failed attempts. Locked for ${minsLeft} min.`,
+            lockedUntil: db.adminLockout.lockedUntil,
+            remainingAttempts: 0,
+          },
+          429,
+        );
+      }
+
+      const expectedPasscode = env.ADMIN_PASSCODE?.trim() || 'RAVI@2026';
+      const isMatch = timingSafeEqualStrings(passcode, expectedPasscode);
+
+      if (!isMatch) {
+        const nextAttempts = (db.adminLockout.attempts || 0) + 1;
+        if (nextAttempts >= 3) {
+          const lockedUntil = now + 5 * 60 * 1000;
+          db.adminLockout = { attempts: 0, lockedUntil };
+          await saveEdgeSettings(env, db);
+          return jsonResponse(
+            {
+              error:
+                'Incorrect Security Passcode 3 times. Locked for 5 minutes.',
+              lockedUntil,
+              remainingAttempts: 0,
+            },
+            429,
+          );
+        }
+        db.adminLockout = { attempts: nextAttempts, lockedUntil: 0 };
+        await saveEdgeSettings(env, db);
+        const remaining = 3 - nextAttempts;
+        return jsonResponse(
+          {
+            error: `Incorrect Security Passcode. (${remaining} attempt${remaining === 1 ? '' : 's'} left)`,
+            remainingAttempts: remaining,
+          },
+          401,
+        );
+      }
+
+      const secret = await resolveSigningSecret(env);
+      const passcodeToken = await createPasscodeToken(secret);
+      return jsonResponse({ ok: true, passcodeToken });
+    }
+
+    // 11b. Admin Auth Step 2: Store PIN Verification
     if (method === 'POST' && pathname === '/api/admin/login') {
       const body = await readJsonBody(request);
+      const secret = await resolveSigningSecret(env);
+      const passcodeToken = String(body.passcodeToken || '').trim();
+      const validStep1 = await verifyPasscodeToken(secret, passcodeToken);
+      if (!validStep1) {
+        return jsonResponse(
+          { error: 'Step 1 security passcode verification required.' },
+          403,
+        );
+      }
+
       const pin = String(body.pin || '').trim();
       if (!pin) {
         return jsonResponse({ error: 'Please enter Admin PIN.' }, 400);
       }
 
-      const envPin = env.ADMIN_PIN?.trim();
       const db = await loadEdgeStore(env);
+      const now = Date.now();
+      if (db.adminLockout.lockedUntil > now) {
+        const minsLeft = Math.max(
+          1,
+          Math.ceil((db.adminLockout.lockedUntil - now) / 60000),
+        );
+        return jsonResponse(
+          {
+            error: `Too many failed attempts. Locked for ${minsLeft} min.`,
+            lockedUntil: db.adminLockout.lockedUntil,
+            remainingAttempts: 0,
+          },
+          429,
+        );
+      }
+
+      const envPin = env.ADMIN_PIN?.trim();
 
       let isValid = false;
       if (envPin) {
@@ -1662,10 +2357,38 @@ Guidelines:
       }
 
       if (!isValid) {
-        return jsonResponse({ error: 'Incorrect Admin PIN.' }, 401);
+        const nextAttempts = (db.adminLockout.attempts || 0) + 1;
+        if (nextAttempts >= 3) {
+          const lockedUntil = now + 5 * 60 * 1000;
+          db.adminLockout = { attempts: 0, lockedUntil };
+          await saveEdgeSettings(env, db);
+          return jsonResponse(
+            {
+              error:
+                'Incorrect PIN 3 times. Admin access locked for 5 minutes.',
+              lockedUntil,
+              remainingAttempts: 0,
+            },
+            429,
+          );
+        }
+        db.adminLockout = { attempts: nextAttempts, lockedUntil: 0 };
+        await saveEdgeSettings(env, db);
+        const remaining = 3 - nextAttempts;
+        return jsonResponse(
+          {
+            error: `Incorrect Admin PIN. (${remaining} attempt${remaining === 1 ? '' : 's'} left)`,
+            remainingAttempts: remaining,
+          },
+          401,
+        );
       }
 
-      const secret = await resolveSigningSecret(env);
+      if (db.adminLockout.attempts > 0 || db.adminLockout.lockedUntil > 0) {
+        db.adminLockout = { attempts: 0, lockedUntil: 0 };
+        await saveEdgeSettings(env, db);
+      }
+
       const token = await createAdminToken(secret);
       return jsonResponse({ token });
     }
@@ -1813,7 +2536,7 @@ Guidelines:
       if (body.repairBanner && typeof body.repairBanner === 'object') {
         const rb = body.repairBanner as Record<string, unknown>;
         const current =
-          db.settings.repairBanner ?? structuredClone(DEFAULT_REPAIR_BANNER_SETTINGS);
+          db.settings.repairBanner ?? cloneDefaultRepairBanner();
         const rawVideoUrl =
           typeof rb.videoUrl === 'string' ? rb.videoUrl.trim() : current.videoUrl;
         const safeVideoUrl =
@@ -2881,7 +3604,14 @@ Return JSON:
 
     return jsonResponse({ error: `API route not found: ${method} ${pathname}` }, 404);
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal server error.';
-    return jsonResponse({ error: message }, 500);
+    const extracted = extractEdgeError(err);
+    return jsonResponse(
+      {
+        error: extracted.error,
+        ...(extracted.code ? { code: extracted.code } : {}),
+        ...(extracted.hint ? { hint: extracted.hint } : {}),
+      },
+      extracted.status,
+    );
   }
 }

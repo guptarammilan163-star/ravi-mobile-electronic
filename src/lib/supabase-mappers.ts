@@ -37,6 +37,11 @@ export interface PendingOtpMeta {
   lastSentAt: number;
 }
 
+export interface AdminLockoutMeta {
+  attempts: number;
+  lockedUntil: number;
+}
+
 export interface StoreSettingsMetaJson {
   repairBanner?: RepairBannerSettings;
   offerScheduleStart?: string;
@@ -46,6 +51,7 @@ export interface StoreSettingsMetaJson {
   loyaltyTiers?: LoyaltyTierConfig[];
   categoryTaxonomy?: CategoryTaxonomy[];
   adminPinHash?: string | null;
+  adminLockout?: AdminLockoutMeta;
   offlineSales?: OfflineSale[];
   nextCustomerNumber?: number;
   nextOrderNumber?: number;

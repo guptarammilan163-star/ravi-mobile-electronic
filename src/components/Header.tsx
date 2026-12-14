@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { Heart, Moon, ShoppingCart, Sun, User } from 'lucide-react';
 import { StoreLogo } from './StoreLogo.tsx';
 
@@ -12,6 +12,7 @@ interface HeaderProps {
   onOpenWishlist: () => void;
   onOpenCart: () => void;
   onLogoClick: () => void;
+  onSecretAdminTrigger: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -24,7 +25,25 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenWishlist,
   onOpenCart,
   onLogoClick,
+  onSecretAdminTrigger,
 }) => {
+  const tapTimestampsRef = useRef<number[]>([]);
+
+  const handleBrandTap = () => {
+    onLogoClick();
+    const now = Date.now();
+    const recentTaps = tapTimestampsRef.current.filter(
+      (timestamp) => now - timestamp <= 3000,
+    );
+    recentTaps.push(now);
+    if (recentTaps.length >= 5) {
+      tapTimestampsRef.current = [];
+      onSecretAdminTrigger();
+    } else {
+      tapTimestampsRef.current = recentTaps;
+    }
+  };
+
   return (
     <header className="sticky top-0 z-40 h-14 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
       <div className="max-w-7xl mx-auto h-full px-2 sm:px-5 flex items-center justify-between gap-2">
@@ -41,7 +60,7 @@ export const Header: React.FC<HeaderProps> = ({
 
           <button
             type="button"
-            onClick={onLogoClick}
+            onClick={handleBrandTap}
             aria-label="Ravi Mobile & Electronic Home"
             className="rounded-full shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600"
           >
@@ -52,7 +71,7 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Center: Two-line Store Title */}
         <button
           type="button"
-          onClick={onLogoClick}
+          onClick={handleBrandTap}
           className="flex flex-col items-center justify-center leading-none min-w-0 px-1 text-center focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
         >
           <span className="font-display text-sm sm:text-base font-extrabold tracking-tight whitespace-nowrap truncate">

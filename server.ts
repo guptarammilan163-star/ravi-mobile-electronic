@@ -136,6 +136,69 @@ function hashCustomerOtp(mobile: string, otp: string): string {
     .digest('hex');
 }
 
+function createNodeOtpToken(mobile: string, otp: string): string {
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const digest = hashCustomerOtp(`${mobile}:${nonce}`, otp);
+  const payload = Buffer.from(
+    JSON.stringify({
+      scope: 'customer-otp',
+      mobile,
+      nonce,
+      digest,
+      exp: Date.now() + 5 * 60 * 1000,
+    }),
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyNodeOtpToken(
+  token: string,
+  mobile: string,
+  otp: string,
+): 'valid' | 'wrong_otp' | 'expired' | 'invalid' {
+  const parts = token.split('.');
+  if (parts.length !== 2) return 'invalid';
+  const [payload, sig] = parts;
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', SESSION_SECRET)
+      .update(payload)
+      .digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return 'invalid';
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      scope?: string;
+      mobile?: string;
+      nonce?: string;
+      digest?: string;
+      exp?: number;
+    };
+    if (
+      parsed.scope !== 'customer-otp' ||
+      parsed.mobile !== mobile ||
+      typeof parsed.nonce !== 'string' ||
+      typeof parsed.digest !== 'string' ||
+      typeof parsed.exp !== 'number'
+    ) {
+      return 'invalid';
+    }
+    if (Date.now() > parsed.exp) return 'expired';
+    const candidate = Buffer.from(hashCustomerOtp(`${mobile}:${parsed.nonce}`, otp), 'hex');
+    const expected = Buffer.from(parsed.digest, 'hex');
+    if (candidate.length !== expected.length || !crypto.timingSafeEqual(candidate, expected)) {
+      return 'wrong_otp';
+    }
+    return 'valid';
+  } catch {
+    return 'invalid';
+  }
+}
+
 function generateUniqueQrId(existingCustomers: Customer[]): string {
   const existingSet = new Set(
     existingCustomers.map((c) => c.qrId.toUpperCase()),
@@ -171,6 +234,44 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+function createPasscodeToken(): string {
+  const exp = Date.now() + 1000 * 60 * 5;
+  const payload = Buffer.from(
+    JSON.stringify({ scope: 'admin-step1', exp }),
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyPasscodeToken(token: string): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length) return false;
+  if (!crypto.timingSafeEqual(sigBuf, expectedBuf)) return false;
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payload, 'base64url').toString('utf-8'),
+    ) as { scope?: string; exp?: number };
+    return (
+      parsed.scope === 'admin-step1' &&
+      typeof parsed.exp === 'number' &&
+      parsed.exp > Date.now()
+    );
+  } catch {
+    return false;
+  }
 }
 
 function createAdminToken(): string {
@@ -773,6 +874,7 @@ Guidelines:
       }
 
       const otp = String(crypto.randomInt(1000, 10000));
+      const otpToken = createNodeOtpToken(mobile, otp);
       customerOtpStore.set(mobile, {
         digest: hashCustomerOtp(mobile, otp),
         expiresAt: now + 5 * 60 * 1000,
@@ -786,6 +888,7 @@ Guidelines:
         expiresInSeconds: 300,
         isExisting: Boolean(existingCustomer),
         whatsappOtpCode: otp,
+        otpToken,
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -797,6 +900,7 @@ Guidelines:
       const name = String(req.body?.name || '').trim();
       const mobile = String(req.body?.mobile || '').replace(/\D/g, '');
       const otp = String(req.body?.otp || '').replace(/\D/g, '');
+      const otpToken = String(req.body?.otpToken || '').trim();
       const referralInput = String(req.body?.referralCode || '')
         .trim()
         .toUpperCase();
@@ -818,15 +922,7 @@ Guidelines:
       }
 
       const otpEntry = customerOtpStore.get(mobile);
-      if (!otpEntry || Date.now() > otpEntry.expiresAt) {
-        customerOtpStore.delete(mobile);
-        res.status(400).json({
-          error: 'OTP has expired. Please tap "Resend OTP" to get a new code.',
-        });
-        return;
-      }
-
-      if (otpEntry.attempts >= 5) {
+      if (otpEntry && otpEntry.attempts >= 5) {
         customerOtpStore.delete(mobile);
         res.status(429).json({
           error: 'Too many wrong OTP attempts. Please request a new OTP.',
@@ -834,18 +930,50 @@ Guidelines:
         return;
       }
 
-      const candidateDigest = Buffer.from(hashCustomerOtp(mobile, otp), 'hex');
-      const expectedDigest = Buffer.from(otpEntry.digest, 'hex');
-      const otpMatches =
-        candidateDigest.length === expectedDigest.length &&
-        crypto.timingSafeEqual(candidateDigest, expectedDigest);
+      let verified = false;
+      if (otpToken) {
+        const tokenStatus = verifyNodeOtpToken(otpToken, mobile, otp);
+        if (tokenStatus === 'expired') {
+          res.status(400).json({
+            error: 'OTP has expired. Please tap "Resend OTP" to get a new code.',
+          });
+          return;
+        }
+        if (tokenStatus === 'wrong_otp') {
+          if (otpEntry) otpEntry.attempts += 1;
+          const remaining = otpEntry ? Math.max(0, 5 - otpEntry.attempts) : 4;
+          res.status(400).json({
+            error: `Incorrect 4-digit OTP. (${remaining} attempts left)`,
+          });
+          return;
+        }
+        if (tokenStatus === 'valid') {
+          verified = true;
+        }
+      }
 
-      if (!otpMatches) {
-        otpEntry.attempts += 1;
-        res.status(400).json({
-          error: `Incorrect 4-digit OTP. (${Math.max(0, 5 - otpEntry.attempts)} attempts left)`,
-        });
-        return;
+      if (!verified) {
+        if (!otpEntry || Date.now() > otpEntry.expiresAt) {
+          customerOtpStore.delete(mobile);
+          res.status(400).json({
+            error: 'OTP has expired. Please tap "Resend OTP" to get a new code.',
+          });
+          return;
+        }
+
+        const candidateDigest = Buffer.from(hashCustomerOtp(mobile, otp), 'hex');
+        const expectedDigest = Buffer.from(otpEntry.digest, 'hex');
+        const otpMatches =
+          candidateDigest.length === expectedDigest.length &&
+          crypto.timingSafeEqual(candidateDigest, expectedDigest);
+
+        if (!otpMatches) {
+          otpEntry.attempts += 1;
+          res.status(400).json({
+            error: `Incorrect 4-digit OTP. (${Math.max(0, 5 - otpEntry.attempts)} attempts left)`,
+          });
+          return;
+        }
       }
 
       customerOtpStore.delete(mobile);
@@ -1165,17 +1293,100 @@ Guidelines:
     }
   });
 
-  // --- Admin Auth ---
+  // --- Admin Auth Step 1: Secret Passcode Verification ---
+  app.post('/api/admin/verify-passcode', async (req, res) => {
+    try {
+      const passcode = String(req.body?.passcode || '').trim();
+      if (!passcode) {
+        res.status(400).json({ error: 'Please enter the Security Passcode.' });
+        return;
+      }
+
+      const db = await refreshFromSupabase();
+      const now = Date.now();
+      if (db.adminLockout.lockedUntil > now) {
+        const minsLeft = Math.max(
+          1,
+          Math.ceil((db.adminLockout.lockedUntil - now) / 60000),
+        );
+        res.status(429).json({
+          error: `Too many failed attempts. Locked for ${minsLeft} min.`,
+          lockedUntil: db.adminLockout.lockedUntil,
+          remainingAttempts: 0,
+        });
+        return;
+      }
+
+      const expectedPasscode =
+        process.env.ADMIN_PASSCODE?.trim() || 'RAVI@2026';
+      const a = Buffer.from(passcode);
+      const b = Buffer.from(expectedPasscode);
+      const isMatch = a.length === b.length && crypto.timingSafeEqual(a, b);
+
+      if (!isMatch) {
+        const nextAttempts = (db.adminLockout.attempts || 0) + 1;
+        if (nextAttempts >= 3) {
+          const lockedUntil = now + 5 * 60 * 1000;
+          db.adminLockout = { attempts: 0, lockedUntil };
+          await saveSettingsToSupabase(db);
+          res.status(429).json({
+            error:
+              'Incorrect Security Passcode 3 times. Locked for 5 minutes.',
+            lockedUntil,
+            remainingAttempts: 0,
+          });
+          return;
+        }
+        db.adminLockout = { attempts: nextAttempts, lockedUntil: 0 };
+        await saveSettingsToSupabase(db);
+        const remaining = 3 - nextAttempts;
+        res.status(401).json({
+          error: `Incorrect Security Passcode. (${remaining} attempt${remaining === 1 ? '' : 's'} left)`,
+          remainingAttempts: remaining,
+        });
+        return;
+      }
+
+      const passcodeToken = createPasscodeToken();
+      res.json({ ok: true, passcodeToken });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // --- Admin Auth Step 2: Store PIN Verification ---
   app.post('/api/admin/login', async (req, res) => {
     try {
+      const passcodeToken = String(req.body?.passcodeToken || '').trim();
+      if (!verifyPasscodeToken(passcodeToken)) {
+        res.status(403).json({
+          error: 'Step 1 security passcode verification required.',
+        });
+        return;
+      }
+
       const pin = String(req.body?.pin || '').trim();
       if (!pin) {
         res.status(400).json({ error: 'Please enter Admin PIN.' });
         return;
       }
 
-      const envPin = process.env.ADMIN_PIN?.trim();
       const db = await refreshFromSupabase();
+      const now = Date.now();
+      if (db.adminLockout.lockedUntil > now) {
+        const minsLeft = Math.max(
+          1,
+          Math.ceil((db.adminLockout.lockedUntil - now) / 60000),
+        );
+        res.status(429).json({
+          error: `Too many failed attempts. Locked for ${minsLeft} min.`,
+          lockedUntil: db.adminLockout.lockedUntil,
+          remainingAttempts: 0,
+        });
+        return;
+      }
+
+      const envPin = process.env.ADMIN_PIN?.trim();
 
       let isValid = false;
       if (envPin) {
@@ -1191,8 +1402,31 @@ Guidelines:
       }
 
       if (!isValid) {
-        res.status(401).json({ error: 'Incorrect Admin PIN.' });
+        const nextAttempts = (db.adminLockout.attempts || 0) + 1;
+        if (nextAttempts >= 3) {
+          const lockedUntil = now + 5 * 60 * 1000;
+          db.adminLockout = { attempts: 0, lockedUntil };
+          await saveSettingsToSupabase(db);
+          res.status(429).json({
+            error: 'Incorrect PIN 3 times. Admin access locked for 5 minutes.',
+            lockedUntil,
+            remainingAttempts: 0,
+          });
+          return;
+        }
+        db.adminLockout = { attempts: nextAttempts, lockedUntil: 0 };
+        await saveSettingsToSupabase(db);
+        const remaining = 3 - nextAttempts;
+        res.status(401).json({
+          error: `Incorrect Admin PIN. (${remaining} attempt${remaining === 1 ? '' : 's'} left)`,
+          remainingAttempts: remaining,
+        });
         return;
+      }
+
+      if (db.adminLockout.attempts > 0 || db.adminLockout.lockedUntil > 0) {
+        db.adminLockout = { attempts: 0, lockedUntil: 0 };
+        await saveSettingsToSupabase(db);
       }
 
       const token = createAdminToken();
@@ -2417,6 +2651,8 @@ Return JSON:
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    const publicDir = path.resolve(process.cwd(), 'public');
+    app.use(express.static(publicDir, { index: false }));
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

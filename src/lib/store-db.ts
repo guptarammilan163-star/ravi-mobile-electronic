@@ -18,6 +18,7 @@ import {
   mapPincodeRow,
   mapProductRow,
   mapSettingsRow,
+  type AdminLockoutMeta,
   type CustomerExtraMeta,
   type PendingOtpMeta,
   type ProductExtraMeta,
@@ -34,6 +35,7 @@ export interface StoreDatabase {
   orders: Order[];
   offlineSales: OfflineSale[];
   adminPinHash: string | null;
+  adminLockout: AdminLockoutMeta;
   nextCustomerNumber: number;
   nextOrderNumber: number;
 }
@@ -102,6 +104,7 @@ function buildMetaJson(db: StoreDatabase): StoreSettingsMetaJson {
         : structuredClone(DEFAULT_LOYALTY_TIERS),
     categoryTaxonomy: db.categoryTaxonomy,
     adminPinHash: db.adminPinHash,
+    adminLockout: db.adminLockout,
     offlineSales: db.offlineSales,
     nextCustomerNumber: db.nextCustomerNumber,
     nextOrderNumber: db.nextOrderNumber,
@@ -227,6 +230,7 @@ export async function refreshFromSupabase(): Promise<StoreDatabase> {
     orders,
     offlineSales: meta.offlineSales ?? [],
     adminPinHash: meta.adminPinHash ?? null,
+    adminLockout: meta.adminLockout ?? { attempts: 0, lockedUntil: 0 },
     nextCustomerNumber: Math.max(
       meta.nextCustomerNumber ?? 1001,
       1001 + customers.length,

@@ -10,6 +10,8 @@ import {
   Camera,
   CheckCircle2,
   CreditCard,
+  Eye,
+  EyeOff,
   FileText,
   FolderPlus,
   Gift,
@@ -69,6 +71,7 @@ interface AdminPanelModalProps {
   latestAlertOrder: Order | null;
   onDismissAlert: () => void;
   onAuthSuccess: (token: string) => void;
+  onLockout: (untilTimestamp?: number) => void;
   onLogout: () => void;
   onClose: () => void;
   onRefreshData: () => Promise<void>;
@@ -107,15 +110,20 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   latestAlertOrder,
   onDismissAlert,
   onAuthSuccess,
+  onLockout,
   onLogout,
   onClose,
   onRefreshData,
   onSettingsUpdated,
   onTaxonomyUpdated,
 }) => {
+  const [passcode, setPasscode] = useState('');
+  const [showPasscode, setShowPasscode] = useState(false);
+  const [passcodeToken, setPasscodeToken] = useState<string | null>(null);
   const [pin, setPin] = useState('');
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
+  const [failedAuthAttempts, setFailedAuthAttempts] = useState(0);
 
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
 
@@ -352,12 +360,67 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     };
   }, [cardCameraActive, open, activeTab, adminToken]);
 
+  useEffect(() => {
+    if (!open) {
+      setPasscode('');
+      setShowPasscode(false);
+      setPasscodeToken(null);
+      setPin('');
+      setAuthError('');
+      setFailedAuthAttempts(0);
+    }
+  }, [open]);
+
   if (!open) return null;
 
   const authHeaders = () => ({
     'Content-Type': 'application/json',
     Authorization: `Bearer ${adminToken || ''}`,
   });
+
+  const handleVerifyPasscode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthLoading(true);
+    try {
+      const res = await fetch('/api/admin/verify-passcode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode }),
+      });
+      const data = await res.json();
+      if (res.status === 429) {
+        setPasscode('');
+        setPasscodeToken(null);
+        setPin('');
+        setFailedAuthAttempts(0);
+        onLockout(data.lockedUntil);
+        return;
+      }
+      if (!res.ok) {
+        const nextFails = failedAuthAttempts + 1;
+        setFailedAuthAttempts(nextFails);
+        if (nextFails >= 3) {
+          setPasscode('');
+          setPasscodeToken(null);
+          setPin('');
+          setFailedAuthAttempts(0);
+          onLockout(data.lockedUntil);
+          return;
+        }
+        setAuthError(data.error || 'Incorrect Security Passcode.');
+        return;
+      }
+      setPasscode('');
+      setShowPasscode(false);
+      setAuthError('');
+      setPasscodeToken(data.passcodeToken);
+    } catch {
+      setAuthError('Network error.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
 
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -367,14 +430,41 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       const res = await fetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin }),
+        body: JSON.stringify({ pin, passcodeToken }),
       });
       const data = await res.json();
+      if (res.status === 429) {
+        setPasscode('');
+        setPasscodeToken(null);
+        setPin('');
+        setFailedAuthAttempts(0);
+        onLockout(data.lockedUntil);
+        return;
+      }
+      if (res.status === 403) {
+        setPasscodeToken(null);
+        setPin('');
+        setAuthError(data.error || 'Step 1 security verification required.');
+        return;
+      }
       if (!res.ok) {
+        const nextFails = failedAuthAttempts + 1;
+        setFailedAuthAttempts(nextFails);
+        if (nextFails >= 3) {
+          setPasscode('');
+          setPasscodeToken(null);
+          setPin('');
+          setFailedAuthAttempts(0);
+          onLockout(data.lockedUntil);
+          return;
+        }
         setAuthError(data.error || 'Incorrect PIN.');
         return;
       }
       setPin('');
+      setPasscodeToken(null);
+      setFailedAuthAttempts(0);
+      setAuthError('');
       onAuthSuccess(data.token);
     } catch {
       setAuthError('Network error.');
@@ -919,7 +1009,14 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
             {adminToken && (
               <button
                 type="button"
-                onClick={onLogout}
+                onClick={() => {
+                  setPasscode('');
+                  setPasscodeToken(null);
+                  setPin('');
+                  setAuthError('');
+                  setFailedAuthAttempts(0);
+                  onLogout();
+                }}
                 className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-rose-600 inline-flex items-center gap-1"
               >
                 <LogOut className="w-3.5 h-3.5" />
@@ -975,41 +1072,101 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
 
         {!adminToken ? (
           <div className="flex-1 flex items-center justify-center p-6">
-            <form
-              onSubmit={handleAdminLogin}
-              className="w-full max-w-sm p-6 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 text-center"
-            >
-              <div className="w-12 h-12 rounded-2xl bg-rose-600 text-white mx-auto flex items-center justify-center">
-                <Lock className="w-6 h-6" />
-              </div>
-              <div>
-                <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                  Admin PIN Verification
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Enter store PIN (Default: 7974)
-                </p>
-              </div>
-              <input
-                type="password"
-                inputMode="numeric"
-                required
-                value={pin}
-                onChange={(e) => setPin(e.target.value)}
-                placeholder="Enter PIN"
-                className="w-full h-11 px-4 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-center text-lg font-mono tracking-[0.4em] text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
-              />
-              {authError && (
-                <p className="text-xs font-medium text-rose-600">{authError}</p>
-              )}
-              <button
-                type="submit"
-                disabled={authLoading}
-                className="w-full min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold"
+            {!passcodeToken ? (
+              <form
+                onSubmit={handleVerifyPasscode}
+                className="w-full max-w-sm p-6 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 text-center"
               >
-                {authLoading ? 'Verifying...' : 'Unlock Admin Panel'}
-              </button>
-            </form>
+                <div className="w-12 h-12 rounded-2xl bg-slate-900 dark:bg-blue-700 text-amber-400 mx-auto flex items-center justify-center">
+                  <ShieldCheck className="w-6 h-6" />
+                </div>
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400">
+                    Owner Verification · Step 1/2
+                  </div>
+                  <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white mt-0.5">
+                    Security Passcode Check
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Enter your secondary owner passcode to proceed to PIN login.
+                  </p>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showPasscode ? 'text' : 'password'}
+                    autoComplete="off"
+                    autoFocus
+                    required
+                    value={passcode}
+                    onChange={(e) => setPasscode(e.target.value)}
+                    placeholder="Enter Secret Passcode"
+                    className="w-full h-11 pl-4 pr-11 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-center text-sm font-mono tracking-wider text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPasscode((prev) => !prev)}
+                    aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
+                    className="absolute right-1 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    {showPasscode ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+                {authError && (
+                  <p className="text-xs font-medium text-rose-600">{authError}</p>
+                )}
+                <button
+                  type="submit"
+                  disabled={authLoading}
+                  className="w-full min-h-[44px] rounded-xl bg-slate-900 dark:bg-blue-700 hover:bg-slate-800 dark:hover:bg-blue-600 text-white text-sm font-semibold transition-colors"
+                >
+                  {authLoading ? 'Verifying Passcode...' : 'Verify & Continue'}
+                </button>
+              </form>
+            ) : (
+              <form
+                onSubmit={handleAdminLogin}
+                className="w-full max-w-sm p-6 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 text-center"
+              >
+                <div className="w-12 h-12 rounded-2xl bg-rose-600 text-white mx-auto flex items-center justify-center">
+                  <Lock className="w-6 h-6" />
+                </div>
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                    Owner Verification · Step 2/2
+                  </div>
+                  <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white mt-0.5">
+                    Admin PIN Verification
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Passcode verified. Enter your store PIN to unlock the dashboard.
+                  </p>
+                </div>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  autoFocus
+                  required
+                  value={pin}
+                  onChange={(e) => setPin(e.target.value)}
+                  placeholder="Enter Store PIN"
+                  className="w-full h-11 px-4 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-center text-lg font-mono tracking-[0.4em] text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
+                />
+                {authError && (
+                  <p className="text-xs font-medium text-rose-600">{authError}</p>
+                )}
+                <button
+                  type="submit"
+                  disabled={authLoading}
+                  className="w-full min-h-[44px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold transition-colors"
+                >
+                  {authLoading ? 'Verifying PIN...' : 'Unlock Admin Panel'}
+                </button>
+              </form>
+            )}
           </div>
         ) : (
           <>

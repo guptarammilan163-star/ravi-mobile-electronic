@@ -28,12 +28,31 @@ export const CustomerOtpAuthForm: React.FC<CustomerOtpAuthFormProps> = ({
   const [mobile, setMobile] = useState('');
   const [referralCode, setReferralCode] = useState('');
   const [otp, setOtp] = useState('');
+  const [otpToken, setOtpToken] = useState('');
   const [whatsappOtpPreview, setWhatsappOtpPreview] = useState('');
   const [showWhatsappCode, setShowWhatsappCode] = useState(false);
   const [isExistingAccount, setIsExistingAccount] = useState(false);
   const [cooldown, setCooldown] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  const parseSafeJson = async (res: Response): Promise<Record<string, unknown>> => {
+    const rawText = await res.text();
+    if (!rawText) return {};
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      return { error: rawText };
+    } catch {
+      return {
+        error:
+          rawText.trim().slice(0, 180) ||
+          `Server returned HTTP ${res.status}.`,
+      };
+    }
+  };
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -76,23 +95,30 @@ export const CustomerOtpAuthForm: React.FC<CustomerOtpAuthFormProps> = ({
           mobile: cleanMobile,
         }),
       });
-      const data = await res.json();
+      const data = await parseSafeJson(res);
       if (!res.ok) {
         if (typeof data.retryAfterSeconds === 'number') {
           setCooldown(data.retryAfterSeconds);
         }
-        setError(data.error || 'Could not send OTP.');
+        const msg =
+          typeof data.error === 'string' && data.error
+            ? data.hint && typeof data.hint === 'string'
+              ? `${data.error} (${data.hint})`
+              : data.error
+            : `Could not send OTP (HTTP ${res.status}).`;
+        setError(msg);
         return;
       }
 
       setWhatsappOtpPreview(String(data.whatsappOtpCode || ''));
+      setOtpToken(String(data.otpToken || ''));
       setIsExistingAccount(Boolean(data.isExisting));
       setShowWhatsappCode(false);
       setOtp('');
       setCooldown(Number(data.cooldownSeconds) || 60);
       setStep('otp');
     } catch {
-      setError('Network error. Please try again.');
+      setError('Network error. Please check your connection and try again.');
     } finally {
       setLoading(false);
     }
@@ -127,17 +153,25 @@ export const CustomerOtpAuthForm: React.FC<CustomerOtpAuthFormProps> = ({
           mobile: mobile.replace(/\D/g, ''),
           referralCode: referralCode.trim().toUpperCase(),
           otp: cleanOtp,
+          otpToken,
         }),
       });
-      const data = await res.json();
+      const data = await parseSafeJson(res);
       if (!res.ok) {
-        setError(data.error || 'OTP verification failed.');
+        const msg =
+          typeof data.error === 'string' && data.error
+            ? data.hint && typeof data.hint === 'string'
+              ? `${data.error} (${data.hint})`
+              : data.error
+            : `OTP verification failed (HTTP ${res.status}).`;
+        setError(msg);
         return;
       }
       setName('');
       setMobile('');
       setReferralCode('');
       setOtp('');
+      setOtpToken('');
       setWhatsappOtpPreview('');
       setStep('details');
       onLoginSuccess(data.customer as Customer);

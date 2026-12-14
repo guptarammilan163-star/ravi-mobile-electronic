@@ -4,7 +4,6 @@ import {
   Check,
   Gift,
   Globe,
-  Lock,
   LogOut,
   Share2,
   ShieldCheck,
@@ -14,6 +13,7 @@ import {
 import { getTranslations, type AppLanguage } from '../lib/i18n.ts';
 import type { Customer, StoreSettings } from '../types.ts';
 import { CustomerOtpAuthForm } from './CustomerOtpAuthForm.tsx';
+import { PWAInstallMenuButton } from './PWAInstallPrompt.tsx';
 import { StoreLogo } from './StoreLogo.tsx';
 
 interface ProfileDrawerProps {
@@ -23,12 +23,10 @@ interface ProfileDrawerProps {
   onChangeLanguage: (lang: AppLanguage) => void;
   logoUrl?: string;
   settings?: StoreSettings;
-  isAdminLoggedIn: boolean;
   onClose: () => void;
   onLoginCustomer: (customer: Customer) => void;
   onLogoutCustomer: () => void;
   onOpenPolicies: () => void;
-  onOpenAdminPanel: () => void;
 }
 
 const LANGUAGE_OPTIONS: { id: AppLanguage; label: string; sub: string }[] = [
@@ -44,12 +42,10 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
   onChangeLanguage,
   logoUrl,
   settings,
-  isAdminLoggedIn,
   onClose,
   onLoginCustomer,
   onLogoutCustomer,
   onOpenPolicies,
-  onOpenAdminPanel,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -264,23 +260,8 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                 </div>
               </div>
             </button>
+            <PWAInstallMenuButton language={language} />
           </div>
-        </div>
-
-        <div className="p-4 border-t border-slate-200 dark:border-slate-800">
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onOpenAdminPanel();
-            }}
-            className="w-full min-h-[44px] px-4 rounded-xl bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-          >
-            <Lock className="w-4 h-4 text-amber-400" />
-            <span>
-              {isAdminLoggedIn ? t.profile.adminOpen : t.profile.adminLogin}
-            </span>
-          </button>
         </div>
       </div>
     </div>
