@@ -49,10 +49,25 @@ let pendingOtpsMap: Record<string, PendingOtpMeta> = {};
 
 export function getSupabaseServer(): SupabaseClient {
   if (supabaseClient) return supabaseClient;
-  const url = process.env.SUPABASE_URL?.trim();
-  const key = process.env.SUPABASE_ANON_KEY?.trim();
+  const url = String(process.env.SUPABASE_URL || '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim()
+    .replace(/\/+$/, '');
+  const key = String(process.env.SUPABASE_ANON_KEY || '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim();
   if (!url || !key) {
     throw new Error('SUPABASE_URL and SUPABASE_ANON_KEY must be set in .env');
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error('Invalid protocol');
+    }
+  } catch {
+    throw new Error(`Invalid SUPABASE_URL configured ("${url.slice(0, 48)}").`);
   }
   supabaseClient = createClient(url, key, {
     auth: { persistSession: false, autoRefreshToken: false },

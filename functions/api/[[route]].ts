@@ -75,17 +75,43 @@ interface EdgeStoreState {
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+function sanitizeSupabaseUrl(raw?: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim()
+    .replace(/\/+$/, '');
+}
+
+function getSupabaseHostname(env: CloudflareEnv): string | undefined {
+  const url = sanitizeSupabaseUrl(env.SUPABASE_URL || env.VITE_SUPABASE_URL);
+  if (!url) return undefined;
+  try {
+    return new URL(url).hostname || undefined;
+  } catch {
+    return url.slice(0, 60);
+  }
+}
+
 class ApiError extends Error {
   status: number;
   code?: string;
   hint?: string;
+  hostname?: string;
 
-  constructor(message: string, status = 500, code?: string, hint?: string) {
+  constructor(
+    message: string,
+    status = 500,
+    code?: string,
+    hint?: string,
+    hostname?: string,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.hint = hint;
+    this.hostname = hostname;
   }
 }
 
@@ -94,80 +120,117 @@ interface ExtractedError {
   error: string;
   code?: string;
   hint?: string;
+  hostname?: string;
 }
 
-function extractEdgeError(err: unknown): ExtractedError {
+function extractEdgeError(err: unknown, fallbackHost?: string): ExtractedError {
   if (err instanceof ApiError) {
+    const host = err.hostname || fallbackHost;
+    const msg =
+      host && !err.message.includes(host)
+        ? `${err.message} [Supabase host: ${host}]`
+        : err.message;
     return {
       status: err.status,
-      error: err.message,
+      error: msg,
       ...(err.code ? { code: err.code } : {}),
       ...(err.hint ? { hint: err.hint } : {}),
+      ...(host ? { hostname: host } : {}),
     };
   }
 
+  let rawMsg = '';
+  let code: string | undefined;
+  let details = '';
+  let rawHint = '';
+
   if (err && typeof err === 'object') {
     const obj = err as Record<string, unknown>;
-    const rawMsg =
+    rawMsg =
       typeof obj.message === 'string' && obj.message.trim()
         ? obj.message.trim()
         : err instanceof Error && err.message
         ? err.message
         : '';
-    const code = typeof obj.code === 'string' && obj.code.trim() ? obj.code.trim() : undefined;
-    const details =
+    code =
+      typeof obj.code === 'string' && obj.code.trim() ? obj.code.trim() : undefined;
+    details =
       typeof obj.details === 'string' && obj.details.trim() ? obj.details.trim() : '';
-    const rawHint =
+    rawHint =
       typeof obj.hint === 'string' && obj.hint.trim() ? obj.hint.trim() : '';
-
-    if (rawMsg || code) {
-      let friendly = rawMsg || `Database error (${code})`;
-      let hint = rawHint || undefined;
-
-      if (code === '42P01') {
-        friendly = `Required Supabase table is missing (${rawMsg}).`;
-        hint = hint || 'Ensure tables store_settings, products, service_pincodes, customers, and orders exist in Supabase.';
-      } else if (code === '42703' || code === 'PGRST204') {
-        friendly = `Supabase table column mismatch (${rawMsg}).`;
-        hint = hint || 'Verify all required columns exist in your Supabase table schema.';
-      } else if (code === '42501') {
-        friendly = `Supabase permission/RLS blocked this operation (${rawMsg}).`;
-        hint = hint || 'Set SUPABASE_SERVICE_ROLE_KEY in Cloudflare Pages environment variables or update RLS policies.';
-      } else if (code === '23505') {
-        friendly = `Duplicate record conflict (${details || rawMsg}).`;
-      } else if (code === 'PGRST301' || /invalid api key|jwt/i.test(rawMsg)) {
-        friendly = `Invalid Supabase API key or JWT (${rawMsg}).`;
-        hint = hint || 'Verify SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY in Cloudflare Pages environment variables.';
-      } else if (details && !friendly.includes(details)) {
-        friendly = `${friendly} (${details})`;
-      }
-
-      return {
-        status: 500,
-        error: friendly,
-        ...(code ? { code } : {}),
-        ...(hint ? { hint } : {}),
-      };
-    }
+  } else if (typeof err === 'string' && err.trim()) {
+    rawMsg = err.trim();
   }
 
-  if (typeof err === 'string' && err.trim()) {
-    return { status: 500, error: err.trim() };
+  if (rawMsg || code) {
+    let friendly = rawMsg || `Database error (${code})`;
+    let hint = rawHint || undefined;
+    const combined = `${rawMsg} ${details}`;
+
+    if (/1016|origin dns|<!doctype|<html|fetch failed|enotfound|getaddrinfo/i.test(combined)) {
+      friendly = `Cloudflare Error 1016 / DNS error connecting to Supabase host "${fallbackHost || 'unknown'}".`;
+      code = code || 'CLOUDFLARE_1016_DNS';
+      hint =
+        hint ||
+        `Verify SUPABASE_URL in Cloudflare Pages Environment Variables points to your active https://<project-ref>.supabase.co URL (currently resolving host: ${fallbackHost || 'unset'}).`;
+    } else if (code === '42P01') {
+      friendly = `Required Supabase table is missing (${rawMsg}).`;
+      hint =
+        hint ||
+        'Ensure tables store_settings, products, service_pincodes, customers, and orders exist in Supabase.';
+    } else if (code === '42703' || code === 'PGRST204') {
+      friendly = `Supabase table column mismatch (${rawMsg}).`;
+      hint = hint || 'Verify all required columns exist in your Supabase table schema.';
+    } else if (code === '42501') {
+      friendly = `Supabase permission/RLS blocked this operation (${rawMsg}).`;
+      hint =
+        hint ||
+        'Set SUPABASE_SERVICE_ROLE_KEY in Cloudflare Pages environment variables or update RLS policies.';
+    } else if (code === '23505') {
+      friendly = `Duplicate record conflict (${details || rawMsg}).`;
+    } else if (code === 'PGRST301' || /invalid api key|jwt/i.test(rawMsg)) {
+      friendly = `Invalid Supabase API key or JWT (${rawMsg}).`;
+      hint =
+        hint ||
+        'Verify SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY in Cloudflare Pages environment variables.';
+    } else if (details && !friendly.includes(details)) {
+      friendly = `${friendly} (${details})`;
+    }
+
+    if (fallbackHost && !friendly.includes(fallbackHost)) {
+      friendly = `${friendly} [Supabase host: ${fallbackHost}]`;
+    }
+
+    return {
+      status: 500,
+      error: friendly,
+      ...(code ? { code } : {}),
+      ...(hint ? { hint } : {}),
+      ...(fallbackHost ? { hostname: fallbackHost } : {}),
+    };
   }
 
   return {
     status: 500,
-    error: 'Unexpected backend error occurred while processing the request.',
+    error: fallbackHost
+      ? `Unexpected backend error while calling Supabase host "${fallbackHost}".`
+      : 'Unexpected backend error occurred while processing the request.',
+    ...(fallbackHost ? { hostname: fallbackHost } : {}),
   };
 }
 
-function throwSupabaseError(contextLabel: string, error: unknown): never {
-  const extracted = extractEdgeError(error);
+function throwSupabaseError(
+  contextLabel: string,
+  error: unknown,
+  hostname?: string,
+): never {
+  const extracted = extractEdgeError(error, hostname);
   throw new ApiError(
     `${contextLabel}: ${extracted.error}`,
     500,
     extracted.code,
     extracted.hint,
+    extracted.hostname || hostname,
   );
 }
 
@@ -263,8 +326,8 @@ async function resolveSigningSecret(env: CloudflareEnv): Promise<string> {
     env.GEMINI_API_KEY?.trim() || '',
     env.ADMIN_PIN?.trim() || '',
     env.ADMIN_PASSCODE?.trim() || '',
-    env.SUPABASE_URL?.trim() || env.VITE_SUPABASE_URL?.trim() || '',
-    env.SUPABASE_ANON_KEY?.trim() || env.VITE_SUPABASE_ANON_KEY?.trim() || '',
+    sanitizeSupabaseUrl(env.SUPABASE_URL || env.VITE_SUPABASE_URL),
+    (env.SUPABASE_ANON_KEY || env.VITE_SUPABASE_ANON_KEY || '').trim(),
   ]
     .filter(Boolean)
     .join('|');
@@ -551,13 +614,17 @@ async function verifyPinEdge(pin: string, storedHash: string): Promise<boolean> 
 }
 
 function getSupabaseClient(env: CloudflareEnv): SupabaseClient {
-  const url = (env.SUPABASE_URL || env.VITE_SUPABASE_URL || '').trim();
-  const key = (
+  const url = sanitizeSupabaseUrl(env.SUPABASE_URL || env.VITE_SUPABASE_URL);
+  const key = String(
     env.SUPABASE_SERVICE_ROLE_KEY ||
-    env.SUPABASE_ANON_KEY ||
-    env.VITE_SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
+      env.SUPABASE_ANON_KEY ||
+      env.VITE_SUPABASE_ANON_KEY ||
+      '',
+  )
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim();
+
   if (!url || !key) {
     const missing: string[] = [];
     if (!url) missing.push('SUPABASE_URL (or VITE_SUPABASE_URL)');
@@ -573,27 +640,34 @@ function getSupabaseClient(env: CloudflareEnv): SupabaseClient {
       'Add these variables in Cloudflare Pages -> Settings -> Environment variables and redeploy.',
     );
   }
+
+  let hostname = '';
   try {
     const parsedUrl = new URL(url);
-    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-      throw new Error('Invalid protocol');
+    hostname = parsedUrl.hostname;
+    if (
+      (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') ||
+      !hostname ||
+      (!hostname.includes('.') && hostname !== 'localhost') ||
+      /YOUR_SUPABASE_URL|YAHAN_/i.test(url)
+    ) {
+      throw new Error('Invalid hostname');
     }
   } catch {
     throw new ApiError(
-      `Invalid SUPABASE_URL configured ("${url.slice(0, 40)}"). Expected an https://...supabase.co URL.`,
+      `Invalid SUPABASE_URL configured (host: "${hostname || url.slice(0, 48)}"). Expected https://<project-ref>.supabase.co`,
       500,
       'INVALID_SUPABASE_URL',
+      'Check SUPABASE_URL in Cloudflare Pages Environment Variables for typos, quotes, or missing https://.',
+      hostname || undefined,
     );
   }
+
   return createClient(url, key, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
       detectSessionInUrl: false,
-    },
-    global: {
-      fetch: (input: RequestInfo | URL, init?: RequestInit) =>
-        globalThis.fetch(input, init),
     },
   });
 }
@@ -646,11 +720,18 @@ async function saveEdgeSettings(
     },
     { onConflict: 'id' },
   );
-  if (error) throwSupabaseError('Failed saving store_settings', error);
+  if (error) {
+    throwSupabaseError(
+      'Failed saving store_settings',
+      error,
+      getSupabaseHostname(env),
+    );
+  }
 }
 
 async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
   const sb = getSupabaseClient(env);
+  const supabaseHost = getSupabaseHostname(env);
   const [settingsRes, prodRes, pinRes, custRes, ordRes] = await Promise.all([
     sb.from('store_settings').select('*').eq('id', 1).maybeSingle(),
     sb.from('products').select('*').order('created_at', { ascending: false }),
@@ -659,11 +740,21 @@ async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
     sb.from('orders').select('*').order('created_at', { ascending: false }),
   ]);
 
-  if (settingsRes.error) throwSupabaseError('Supabase read store_settings', settingsRes.error);
-  if (prodRes.error) throwSupabaseError('Supabase read products', prodRes.error);
-  if (pinRes.error) throwSupabaseError('Supabase read service_pincodes', pinRes.error);
-  if (custRes.error) throwSupabaseError('Supabase read customers', custRes.error);
-  if (ordRes.error) throwSupabaseError('Supabase read orders', ordRes.error);
+  if (settingsRes.error) {
+    throwSupabaseError('Supabase read store_settings', settingsRes.error, supabaseHost);
+  }
+  if (prodRes.error) {
+    throwSupabaseError('Supabase read products', prodRes.error, supabaseHost);
+  }
+  if (pinRes.error) {
+    throwSupabaseError('Supabase read service_pincodes', pinRes.error, supabaseHost);
+  }
+  if (custRes.error) {
+    throwSupabaseError('Supabase read customers', custRes.error, supabaseHost);
+  }
+  if (ordRes.error) {
+    throwSupabaseError('Supabase read orders', ordRes.error, supabaseHost);
+  }
 
   const { settings, meta } = mapSettingsRow(
     (settingsRes.data as Record<string, unknown> | null) ?? undefined,
@@ -1510,7 +1601,11 @@ Guidelines:
         .eq('phone', mobile)
         .maybeSingle();
       if (lookupErr) {
-        throwSupabaseError('Failed checking customer mobile in Supabase', lookupErr);
+        throwSupabaseError(
+          'Failed checking customer mobile in Supabase',
+          lookupErr,
+          getSupabaseHostname(env),
+        );
       }
 
       if (existingRow && existingRow.is_blocked === true) {
@@ -1798,7 +1893,11 @@ Guidelines:
         .eq('phone', mobile)
         .maybeSingle();
       if (custLookupErr) {
-        throwSupabaseError('Failed reading customers table', custLookupErr);
+        throwSupabaseError(
+          'Failed reading customers table',
+          custLookupErr,
+          getSupabaseHostname(env),
+        );
       }
 
       if (existingRow) {
@@ -1835,7 +1934,11 @@ Guidelines:
           .select('*')
           .single();
         if (updErr) {
-          throwSupabaseError('Failed updating existing customer', updErr);
+          throwSupabaseError(
+            'Failed updating existing customer',
+            updErr,
+            getSupabaseHostname(env),
+          );
         }
 
         const existingExtra = customerExtras[existingId];
@@ -1978,7 +2081,11 @@ Guidelines:
       }
 
       if (!insertedRow) {
-        throwSupabaseError('Failed creating customer in Supabase', lastInsertErr);
+        throwSupabaseError(
+          'Failed creating customer in Supabase',
+          lastInsertErr,
+          getSupabaseHostname(env),
+        );
       }
 
       await persistCustomerMetaBestEffort();
@@ -2252,17 +2359,59 @@ Guidelines:
         );
       }
 
-      const db = await loadEdgeStore(env);
+      const sb = getSupabaseClient(env);
+      const supabaseHost = getSupabaseHostname(env);
       const now = Date.now();
-      if (db.adminLockout.lockedUntil > now) {
+
+      const { data: settingsRow, error: settingsErr } = await sb
+        .from('store_settings')
+        .select('*')
+        .eq('id', 1)
+        .maybeSingle();
+      if (settingsErr) {
+        throwSupabaseError(
+          'Failed reading store_settings for admin verification',
+          settingsErr,
+          supabaseHost,
+        );
+      }
+
+      const { settings, meta } = mapSettingsRow(
+        (settingsRow as Record<string, unknown> | null) ?? undefined,
+      );
+      let adminLockout = meta.adminLockout ?? { attempts: 0, lockedUntil: 0 };
+
+      const persistAdminLockout = async (nextLockout: AdminLockoutMeta) => {
+        try {
+          await sb.from('store_settings').upsert(
+            {
+              id: 1,
+              marquee_text: settings.offerTickerText,
+              marquee_active: settings.offerTickerEnabled,
+              hero_banner_url: settings.heroBannerUrl || null,
+              logo_url: settings.logoUrl || null,
+              referral_reward_amount: settings.referralRewardReferrer ?? 100,
+              repairing_items: {
+                ...meta,
+                adminLockout: nextLockout,
+              },
+            },
+            { onConflict: 'id' },
+          );
+        } catch {
+          // Non-fatal if store_settings is read-only
+        }
+      };
+
+      if (adminLockout.lockedUntil > now) {
         const minsLeft = Math.max(
           1,
-          Math.ceil((db.adminLockout.lockedUntil - now) / 60000),
+          Math.ceil((adminLockout.lockedUntil - now) / 60000),
         );
         return jsonResponse(
           {
             error: `Too many failed attempts. Locked for ${minsLeft} min.`,
-            lockedUntil: db.adminLockout.lockedUntil,
+            lockedUntil: adminLockout.lockedUntil,
             remainingAttempts: 0,
           },
           429,
@@ -2273,11 +2422,11 @@ Guidelines:
       const isMatch = timingSafeEqualStrings(passcode, expectedPasscode);
 
       if (!isMatch) {
-        const nextAttempts = (db.adminLockout.attempts || 0) + 1;
+        const nextAttempts = (adminLockout.attempts || 0) + 1;
         if (nextAttempts >= 3) {
           const lockedUntil = now + 5 * 60 * 1000;
-          db.adminLockout = { attempts: 0, lockedUntil };
-          await saveEdgeSettings(env, db);
+          adminLockout = { attempts: 0, lockedUntil };
+          await persistAdminLockout(adminLockout);
           return jsonResponse(
             {
               error:
@@ -2288,8 +2437,8 @@ Guidelines:
             429,
           );
         }
-        db.adminLockout = { attempts: nextAttempts, lockedUntil: 0 };
-        await saveEdgeSettings(env, db);
+        adminLockout = { attempts: nextAttempts, lockedUntil: 0 };
+        await persistAdminLockout(adminLockout);
         const remaining = 3 - nextAttempts;
         return jsonResponse(
           {
@@ -2323,17 +2472,64 @@ Guidelines:
         return jsonResponse({ error: 'Please enter Admin PIN.' }, 400);
       }
 
-      const db = await loadEdgeStore(env);
+      const sb = getSupabaseClient(env);
+      const supabaseHost = getSupabaseHostname(env);
       const now = Date.now();
-      if (db.adminLockout.lockedUntil > now) {
+
+      const { data: settingsRow, error: settingsErr } = await sb
+        .from('store_settings')
+        .select('*')
+        .eq('id', 1)
+        .maybeSingle();
+      if (settingsErr) {
+        throwSupabaseError(
+          'Failed reading store_settings for admin login',
+          settingsErr,
+          supabaseHost,
+        );
+      }
+
+      const { settings, meta } = mapSettingsRow(
+        (settingsRow as Record<string, unknown> | null) ?? undefined,
+      );
+      let adminLockout = meta.adminLockout ?? { attempts: 0, lockedUntil: 0 };
+      let adminPinHash = meta.adminPinHash ?? null;
+
+      const persistAdminMeta = async (
+        nextLockout: AdminLockoutMeta,
+        nextPinHash = adminPinHash,
+      ) => {
+        try {
+          await sb.from('store_settings').upsert(
+            {
+              id: 1,
+              marquee_text: settings.offerTickerText,
+              marquee_active: settings.offerTickerEnabled,
+              hero_banner_url: settings.heroBannerUrl || null,
+              logo_url: settings.logoUrl || null,
+              referral_reward_amount: settings.referralRewardReferrer ?? 100,
+              repairing_items: {
+                ...meta,
+                adminPinHash: nextPinHash,
+                adminLockout: nextLockout,
+              },
+            },
+            { onConflict: 'id' },
+          );
+        } catch {
+          // Non-fatal if store_settings is read-only
+        }
+      };
+
+      if (adminLockout.lockedUntil > now) {
         const minsLeft = Math.max(
           1,
-          Math.ceil((db.adminLockout.lockedUntil - now) / 60000),
+          Math.ceil((adminLockout.lockedUntil - now) / 60000),
         );
         return jsonResponse(
           {
             error: `Too many failed attempts. Locked for ${minsLeft} min.`,
-            lockedUntil: db.adminLockout.lockedUntil,
+            lockedUntil: adminLockout.lockedUntil,
             remainingAttempts: 0,
           },
           429,
@@ -2345,23 +2541,23 @@ Guidelines:
       let isValid = false;
       if (envPin) {
         isValid = timingSafeEqualStrings(pin, envPin);
-      } else if (db.adminPinHash && db.adminPinHash.startsWith('pbkdf2$')) {
-        isValid = await verifyPinEdge(pin, db.adminPinHash);
-      } else if (!db.adminPinHash) {
-        db.adminPinHash = await hashPinPbkdf2('7974');
-        await saveEdgeSettings(env, db);
-        isValid = await verifyPinEdge(pin, db.adminPinHash);
+      } else if (adminPinHash && adminPinHash.startsWith('pbkdf2$')) {
+        isValid = await verifyPinEdge(pin, adminPinHash);
+      } else if (!adminPinHash) {
+        adminPinHash = await hashPinPbkdf2('7974');
+        await persistAdminMeta(adminLockout, adminPinHash);
+        isValid = await verifyPinEdge(pin, adminPinHash);
       } else {
         // Legacy Node scrypt hash fallback if ADMIN_PIN unset on edge
         isValid = timingSafeEqualStrings(pin, '7974');
       }
 
       if (!isValid) {
-        const nextAttempts = (db.adminLockout.attempts || 0) + 1;
+        const nextAttempts = (adminLockout.attempts || 0) + 1;
         if (nextAttempts >= 3) {
           const lockedUntil = now + 5 * 60 * 1000;
-          db.adminLockout = { attempts: 0, lockedUntil };
-          await saveEdgeSettings(env, db);
+          adminLockout = { attempts: 0, lockedUntil };
+          await persistAdminMeta(adminLockout);
           return jsonResponse(
             {
               error:
@@ -2372,8 +2568,8 @@ Guidelines:
             429,
           );
         }
-        db.adminLockout = { attempts: nextAttempts, lockedUntil: 0 };
-        await saveEdgeSettings(env, db);
+        adminLockout = { attempts: nextAttempts, lockedUntil: 0 };
+        await persistAdminMeta(adminLockout);
         const remaining = 3 - nextAttempts;
         return jsonResponse(
           {
@@ -2384,9 +2580,9 @@ Guidelines:
         );
       }
 
-      if (db.adminLockout.attempts > 0 || db.adminLockout.lockedUntil > 0) {
-        db.adminLockout = { attempts: 0, lockedUntil: 0 };
-        await saveEdgeSettings(env, db);
+      if (adminLockout.attempts > 0 || adminLockout.lockedUntil > 0) {
+        adminLockout = { attempts: 0, lockedUntil: 0 };
+        await persistAdminMeta(adminLockout);
       }
 
       const token = await createAdminToken(secret);
@@ -3604,10 +3800,12 @@ Return JSON:
 
     return jsonResponse({ error: `API route not found: ${method} ${pathname}` }, 404);
   } catch (err) {
-    const extracted = extractEdgeError(err);
+    const supabaseHost = getSupabaseHostname(env);
+    const extracted = extractEdgeError(err, supabaseHost);
     return jsonResponse(
       {
         error: extracted.error,
+        ...(extracted.hostname ? { hostname: extracted.hostname } : {}),
         ...(extracted.code ? { code: extracted.code } : {}),
         ...(extracted.hint ? { hint: extracted.hint } : {}),
       },

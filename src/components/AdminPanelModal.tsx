@@ -378,6 +378,24 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     Authorization: `Bearer ${adminToken || ''}`,
   });
 
+  const parseSafeAuthJson = async (res: Response): Promise<Record<string, unknown>> => {
+    const rawText = await res.text();
+    if (!rawText) return {};
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      return { error: rawText };
+    } catch {
+      return {
+        error:
+          rawText.trim().slice(0, 180) ||
+          `Server returned HTTP ${res.status}.`,
+      };
+    }
+  };
+
   const handleVerifyPasscode = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError('');
@@ -388,13 +406,23 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode }),
       });
-      const data = await res.json();
+      const data = await parseSafeAuthJson(res);
       if (res.status === 429) {
         setPasscode('');
         setPasscodeToken(null);
         setPin('');
         setFailedAuthAttempts(0);
-        onLockout(data.lockedUntil);
+        onLockout(typeof data.lockedUntil === 'number' ? data.lockedUntil : undefined);
+        return;
+      }
+      if (res.status >= 500) {
+        const msg =
+          typeof data.error === 'string' && data.error
+            ? data.hint && typeof data.hint === 'string'
+              ? `${data.error} (${data.hint})`
+              : data.error
+            : `Backend error (HTTP ${res.status}).`;
+        setAuthError(msg);
         return;
       }
       if (!res.ok) {
@@ -405,16 +433,20 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           setPasscodeToken(null);
           setPin('');
           setFailedAuthAttempts(0);
-          onLockout(data.lockedUntil);
+          onLockout(typeof data.lockedUntil === 'number' ? data.lockedUntil : undefined);
           return;
         }
-        setAuthError(data.error || 'Incorrect Security Passcode.');
+        setAuthError(
+          typeof data.error === 'string' && data.error
+            ? data.error
+            : 'Incorrect Security Passcode.',
+        );
         return;
       }
       setPasscode('');
       setShowPasscode(false);
       setAuthError('');
-      setPasscodeToken(data.passcodeToken);
+      setPasscodeToken(String(data.passcodeToken || ''));
     } catch {
       setAuthError('Network error.');
     } finally {
@@ -432,19 +464,33 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin, passcodeToken }),
       });
-      const data = await res.json();
+      const data = await parseSafeAuthJson(res);
       if (res.status === 429) {
         setPasscode('');
         setPasscodeToken(null);
         setPin('');
         setFailedAuthAttempts(0);
-        onLockout(data.lockedUntil);
+        onLockout(typeof data.lockedUntil === 'number' ? data.lockedUntil : undefined);
         return;
       }
       if (res.status === 403) {
         setPasscodeToken(null);
         setPin('');
-        setAuthError(data.error || 'Step 1 security verification required.');
+        setAuthError(
+          typeof data.error === 'string' && data.error
+            ? data.error
+            : 'Step 1 security verification required.',
+        );
+        return;
+      }
+      if (res.status >= 500) {
+        const msg =
+          typeof data.error === 'string' && data.error
+            ? data.hint && typeof data.hint === 'string'
+              ? `${data.error} (${data.hint})`
+              : data.error
+            : `Backend error (HTTP ${res.status}).`;
+        setAuthError(msg);
         return;
       }
       if (!res.ok) {
@@ -455,17 +501,21 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           setPasscodeToken(null);
           setPin('');
           setFailedAuthAttempts(0);
-          onLockout(data.lockedUntil);
+          onLockout(typeof data.lockedUntil === 'number' ? data.lockedUntil : undefined);
           return;
         }
-        setAuthError(data.error || 'Incorrect PIN.');
+        setAuthError(
+          typeof data.error === 'string' && data.error
+            ? data.error
+            : 'Incorrect PIN.',
+        );
         return;
       }
       setPin('');
       setPasscodeToken(null);
       setFailedAuthAttempts(0);
       setAuthError('');
-      onAuthSuccess(data.token);
+      onAuthSuccess(String(data.token || ''));
     } catch {
       setAuthError('Network error.');
     } finally {
