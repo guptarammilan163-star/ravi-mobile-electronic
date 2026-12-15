@@ -141,7 +141,9 @@ export default function App() {
       }
       const params = new URLSearchParams(window.location.search);
       const path = window.location.pathname.replace(/\/+$/, '').toLowerCase();
-      return params.get('admin') === 'true' || path === '/admin';
+      return (
+        params.get('portal') === 'ravi-owner' || path === '/ravi-owner-portal'
+      );
     } catch {
       return false;
     }

@@ -32,15 +32,19 @@ export const Header: React.FC<HeaderProps> = ({
   const handleBrandTap = () => {
     onLogoClick();
     const now = Date.now();
-    const recentTaps = tapTimestampsRef.current.filter(
-      (timestamp) => now - timestamp <= 3000,
-    );
-    recentTaps.push(now);
-    if (recentTaps.length >= 5) {
+    const prevTaps = tapTimestampsRef.current;
+    const lastTap = prevTaps[prevTaps.length - 1];
+
+    const continuousTaps =
+      lastTap !== undefined && now - lastTap > 1500
+        ? [now]
+        : [...prevTaps, now].filter((timestamp) => now - timestamp <= 6000);
+
+    if (continuousTaps.length >= 15) {
       tapTimestampsRef.current = [];
       onSecretAdminTrigger();
     } else {
-      tapTimestampsRef.current = recentTaps;
+      tapTimestampsRef.current = continuousTaps;
     }
   };
 
