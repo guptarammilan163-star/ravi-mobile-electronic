@@ -26,6 +26,15 @@
   font-variant-numeric: tabular-nums;
 }
 
+.brand-split-gradient {
+  display: inline-block;
+  background: linear-gradient(180deg, #DC2626 50%, #2563EB 50%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+}
+
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }

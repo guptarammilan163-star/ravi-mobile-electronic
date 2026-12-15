@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   Camera,
   FileText,
+  Gamepad2,
   Headphones,
   LayoutGrid,
   Mic,
@@ -249,6 +250,12 @@ export const CategoryView: React.FC<CategoryViewProps> = ({
       icon: Sun,
     },
     {
+      id: 'Kids & Toys',
+      label: t.category.labels['Kids & Toys'],
+      mobileLabel: language === 'hi' ? 'खिलौने' : 'Kids & Toys',
+      icon: Gamepad2,
+    },
+    {
       id: 'CSC Services',
       label: t.category.labels['CSC Services'],
       mobileLabel: 'CSC',
@@ -361,8 +368,8 @@ export const CategoryView: React.FC<CategoryViewProps> = ({
         </div>
       )}
 
-      {/* Compact Main Category Bar — all 6 options fit cleanly on one mobile screen without clipping */}
-      <div className="grid grid-cols-6 gap-1 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+      {/* Compact Main Category Bar — scrollable on narrow mobile, wrapped cleanly on tablet/desktop */}
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1 sm:pb-0 sm:flex-wrap sm:gap-2">
         {compactCategories.map((cat) => {
           const Icon = cat.icon;
           const active = selectedCategory === cat.id;
@@ -372,19 +379,15 @@ export const CategoryView: React.FC<CategoryViewProps> = ({
               type="button"
               onClick={() => handleCategoryChange(cat.id)}
               title={cat.label}
-              className={`min-h-[42px] px-1 sm:px-3 py-1.5 rounded-xl text-[9.5px] sm:text-xs font-semibold flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 transition-colors text-center leading-tight overflow-hidden ${
+              className={`min-h-[44px] px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
                 active
                   ? 'bg-red-600 text-white shadow-xs'
                   : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
               }`}
             >
               <Icon className="w-3.5 h-3.5 shrink-0" />
-              <span className="sm:hidden truncate w-full">
-                {cat.mobileLabel}
-              </span>
-              <span className="hidden sm:inline whitespace-nowrap">
-                {cat.label}
-              </span>
+              <span className="sm:hidden">{cat.mobileLabel}</span>
+              <span className="hidden sm:inline">{cat.label}</span>
             </button>
           );
         })}

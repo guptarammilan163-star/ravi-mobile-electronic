@@ -6,8 +6,10 @@ import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
+  deleteCustomerFromSupabase,
   deletePincodeFromSupabase,
   deleteProductFromSupabase,
+  getCustomerPasswordHash,
   hashPin,
   initSupabaseStore,
   insertOrderToSupabase,
@@ -120,85 +122,6 @@ const PORT = 3000;
 const SESSION_SECRET =
   process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
-interface PendingOtpEntry {
-  digest: string;
-  expiresAt: number;
-  attempts: number;
-  lastSentAt: number;
-}
-
-const customerOtpStore = new Map<string, PendingOtpEntry>();
-
-function hashCustomerOtp(mobile: string, otp: string): string {
-  return crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(`${mobile}:${otp}`)
-    .digest('hex');
-}
-
-function createNodeOtpToken(mobile: string, otp: string): string {
-  const nonce = crypto.randomBytes(8).toString('hex');
-  const digest = hashCustomerOtp(`${mobile}:${nonce}`, otp);
-  const payload = Buffer.from(
-    JSON.stringify({
-      scope: 'customer-otp',
-      mobile,
-      nonce,
-      digest,
-      exp: Date.now() + 5 * 60 * 1000,
-    }),
-  ).toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(payload)
-    .digest('base64url');
-  return `${payload}.${sig}`;
-}
-
-function verifyNodeOtpToken(
-  token: string,
-  mobile: string,
-  otp: string,
-): 'valid' | 'wrong_otp' | 'expired' | 'invalid' {
-  const parts = token.split('.');
-  if (parts.length !== 2) return 'invalid';
-  const [payload, sig] = parts;
-  try {
-    const expectedSig = crypto
-      .createHmac('sha256', SESSION_SECRET)
-      .update(payload)
-      .digest('base64url');
-    const a = Buffer.from(sig);
-    const b = Buffer.from(expectedSig);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return 'invalid';
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-      scope?: string;
-      mobile?: string;
-      nonce?: string;
-      digest?: string;
-      exp?: number;
-    };
-    if (
-      parsed.scope !== 'customer-otp' ||
-      parsed.mobile !== mobile ||
-      typeof parsed.nonce !== 'string' ||
-      typeof parsed.digest !== 'string' ||
-      typeof parsed.exp !== 'number'
-    ) {
-      return 'invalid';
-    }
-    if (Date.now() > parsed.exp) return 'expired';
-    const candidate = Buffer.from(hashCustomerOtp(`${mobile}:${parsed.nonce}`, otp), 'hex');
-    const expected = Buffer.from(parsed.digest, 'hex');
-    if (candidate.length !== expected.length || !crypto.timingSafeEqual(candidate, expected)) {
-      return 'wrong_otp';
-    }
-    return 'valid';
-  } catch {
-    return 'invalid';
-  }
-}
-
 function generateUniqueQrId(existingCustomers: Customer[]): string {
   const existingSet = new Set(
     existingCustomers.map((c) => c.qrId.toUpperCase()),
@@ -221,6 +144,31 @@ function generateUniqueReferralCode(existingCustomers: Customer[]): string {
   return `RAVI${Date.now().toString().slice(-4)}`;
 }
 
+const GEMINI_FALLBACK_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+];
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableGeminiError(status: number, message: string): boolean {
+  if (
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504
+  ) {
+    return true;
+  }
+  return /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|overloaded|high demand|try again/i.test(
+    message,
+  );
+}
+
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -234,6 +182,51 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+async function generateGeminiWithFallback(
+  params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
+  models: string[] = GEMINI_FALLBACK_MODELS,
+  maxRetriesPerModel = 3,
+): Promise<{ text: string; model: string }> {
+  const ai = getGeminiClient();
+  let lastError: Error = new Error('Gemini service is temporarily unavailable.');
+
+  for (const model of models) {
+    for (let attempt = 0; attempt < maxRetriesPerModel; attempt++) {
+      try {
+        const response = await ai.models.generateContent({
+          ...params,
+          model,
+        });
+        const text = (response.text ?? '').trim();
+        if (text) {
+          return { text, model };
+        }
+        lastError = new Error(`Empty response from ${model}`);
+      } catch (err) {
+        const e = err instanceof Error ? err : new Error(String(err));
+        const status =
+          typeof (err as { status?: unknown })?.status === 'number'
+            ? (err as { status: number }).status
+            : 0;
+        lastError = e;
+        if (status === 404) {
+          break;
+        }
+        if (
+          isRetryableGeminiError(status, e.message) &&
+          attempt < maxRetriesPerModel - 1
+        ) {
+          await sleepMs(350 * (attempt + 1));
+          continue;
+        }
+        break;
+      }
+    }
+  }
+
+  throw lastError;
 }
 
 function createPasscodeToken(): string {
@@ -470,6 +463,130 @@ async function startServer() {
     }
   });
 
+  app.get('/api/pwa-icon', async (req, res) => {
+    const sizeParam = String(req.query.size || '512');
+    let logoUrl = '';
+    try {
+      const db = await refreshFromSupabase();
+      logoUrl = (db.settings.logoUrl || '').trim();
+    } catch {
+      logoUrl = '';
+    }
+
+    const dataMatch = /^data:(image\/(?:png|jpeg|jpg|webp|svg\+xml));base64,([A-Za-z0-9+/=\s]+)$/i.exec(
+      logoUrl,
+    );
+    if (dataMatch) {
+      const rawMime = dataMatch[1].toLowerCase();
+      const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+      const buf = Buffer.from(dataMatch[2].replace(/\s+/g, ''), 'base64');
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.status(200).send(buf);
+      return;
+    }
+
+    if (
+      logoUrl.startsWith('/uploads/') ||
+      logoUrl.startsWith('https://') ||
+      logoUrl.startsWith('http://')
+    ) {
+      res.redirect(302, logoUrl);
+      return;
+    }
+
+    const fallbackPath =
+      sizeParam === '180'
+        ? '/apple-touch-icon.png'
+        : sizeParam === '192'
+        ? '/pwa-192x192.png'
+        : '/pwa-512x512.png';
+    res.redirect(302, fallbackPath);
+  });
+
+  app.get('/api/manifest.json', async (_req, res) => {
+    let logoUrl = '';
+    try {
+      const db = await refreshFromSupabase();
+      logoUrl = (db.settings.logoUrl || '').trim();
+    } catch {
+      logoUrl = '';
+    }
+
+    let logoHash = 'default';
+    if (logoUrl) {
+      let h = 2166136261;
+      for (let i = 0; i < logoUrl.length; i++) {
+        h ^= logoUrl.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      logoHash = (h >>> 0).toString(36);
+    }
+
+    const dataMatch = /^data:(image\/(?:png|jpeg|jpg|webp|svg\+xml));base64,/i.exec(
+      logoUrl,
+    );
+    const detectedMime = dataMatch
+      ? dataMatch[1].toLowerCase() === 'image/jpg'
+        ? 'image/jpeg'
+        : dataMatch[1].toLowerCase()
+      : 'image/png';
+
+    const icons = logoUrl
+      ? [
+          {
+            src: `/api/pwa-icon?size=192&v=${logoHash}`,
+            sizes: '192x192',
+            type: detectedMime,
+            purpose: 'any',
+          },
+          {
+            src: `/api/pwa-icon?size=512&v=${logoHash}`,
+            sizes: '512x512',
+            type: detectedMime,
+            purpose: 'any',
+          },
+        ]
+      : [
+          {
+            src: '/pwa-192x192.png',
+            sizes: '192x192',
+            type: 'image/png',
+            purpose: 'any',
+          },
+          {
+            src: '/pwa-512x512.png',
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'any',
+          },
+          {
+            src: '/pwa-maskable-512x512.png',
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'maskable',
+          },
+        ];
+
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.status(200).json({
+      id: '/',
+      name: 'Ravi Mobile & Electronic',
+      short_name: 'Ravi Mobile',
+      description:
+        'Shop Mobiles, Accessories, Fashion, Electronics & Solar, and Kids & Toys with instant QR Loyalty Discounts at Ravi Mobile & Electronic, Pondi Kala.',
+      start_url: '/',
+      scope: '/',
+      display: 'standalone',
+      orientation: 'portrait-primary',
+      background_color: '#ffffff',
+      theme_color: '#e11d48',
+      categories: ['shopping', 'lifestyle'],
+      icons,
+    });
+  });
+
   // --- Public Catalog & Store Data ---
   app.get('/api/products', async (_req, res) => {
     try {
@@ -528,9 +645,7 @@ async function startServer() {
         .map((t) => `${t.category}: ${t.subcategories.join(', ')}`)
         .join(' | ');
 
-      const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const { text: rawText } = await generateGeminiWithFallback({
         contents: {
           parts: [
             {
@@ -543,10 +658,10 @@ async function startServer() {
               text: `Identify the product in this customer photo for "Ravi Mobile & Electronic".
 Available categories & subcategories: ${taxonomySummary}.
 Return JSON with:
-- detectedLabel: short 2-3 word item name (e.g., "Bluetooth Earbuds", "Android Phone", "Solar Panel")
-- category: exact match from ["Mobiles", "Accessories", "Fashion", "Electronics & Solar"]
+- detectedLabel: short 2-3 word item name (e.g., "Bluetooth Earbuds", "Android Phone", "Solar Panel", "RC Toy Car")
+- category: exact match from ["Mobiles", "Accessories", "Fashion", "Electronics & Solar", "Kids & Toys"]
 - subcategory: closest subcategory from the available list
-- searchKeywords: 1-2 single search words likely to match our catalog titles (e.g. "Bluetooth" or "Solar" or "Watch" or "Power Bank")`,
+- searchKeywords: 1-2 single search words likely to match our catalog titles (e.g. "Bluetooth" or "Solar" or "Watch" or "Toy")`,
             },
           ],
         },
@@ -570,7 +685,7 @@ Return JSON with:
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      const parsed = JSON.parse(rawText || '{}') as {
         detectedLabel?: string;
         category?: string;
         subcategory?: string;
@@ -587,9 +702,9 @@ Return JSON with:
       });
     } catch (err) {
       console.error('Visual search error:', err);
-      const msg =
-        err instanceof Error ? err.message : 'Visual search failed.';
-      res.status(500).json({ error: msg });
+      res.status(503).json({
+        error: 'AI Visual Search is temporarily busy. Please search by text or voice.',
+      });
     }
   });
 
@@ -803,28 +918,24 @@ Guidelines:
 - Keep answers concise (2-5 sentences) and easy to read on mobile.`;
 
     if (process.env.GEMINI_API_KEY) {
-      const ai = getGeminiClient();
       const contents = sanitized.map((m: { role: string; text: string }) => ({
         role: m.role === 'model' ? 'model' : 'user',
         parts: [{ text: m.text }],
       }));
-      for (const modelName of ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']) {
-        try {
-          const response = await ai.models.generateContent({
-            model: modelName,
+      try {
+        const { text: reply, model: usedModel } =
+          await generateGeminiWithFallback({
             contents,
             config: {
               systemInstruction: systemPrompt,
             },
           });
-          const reply = (response.text ?? '').trim();
-          if (reply) {
-            res.json({ reply, source: modelName });
-            return;
-          }
-        } catch (err) {
-          console.warn(`Chatbot model ${modelName} fallback triggered:`, err);
+        if (reply) {
+          res.json({ reply, source: usedModel });
+          return;
         }
+      } catch (err) {
+        console.warn('Chatbot Gemini fallback triggered:', err);
       }
     }
 
@@ -834,79 +945,25 @@ Guidelines:
     });
   });
 
-  // --- Customer 4-Digit Mobile OTP Send & Verified Auth ---
-  app.post('/api/customers/otp/send', async (req, res) => {
+  // --- Customer Registration (5 Mandatory Fields + Salted PBKDF2 Password) ---
+  app.post('/api/auth/register', async (req, res) => {
     try {
       const name = String(req.body?.name || '').trim();
       const mobile = String(req.body?.mobile || '').replace(/\D/g, '');
-
-      if (!name || name.length < 2) {
-        res.status(400).json({ error: 'Please enter your full name.' });
-        return;
-      }
-      if (!/^[6-9]\d{9}$/.test(mobile)) {
-        res.status(400).json({
-          error:
-            'Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.',
-        });
-        return;
-      }
-
-      const now = Date.now();
-      const existingOtp = customerOtpStore.get(mobile);
-      if (existingOtp && now - existingOtp.lastSentAt < 50_000) {
-        const waitSec = Math.ceil((50_000 - (now - existingOtp.lastSentAt)) / 1000);
-        res.status(429).json({
-          error: `Please wait ${waitSec}s before requesting another OTP.`,
-          retryAfterSeconds: waitSec,
-        });
-        return;
-      }
-
-      const db = await refreshFromSupabase();
-      const existingCustomer = db.customers.find((c) => c.mobile === mobile);
-      if (existingCustomer && existingCustomer.isActive === false) {
-        res.status(403).json({
-          error:
-            'This Loyalty QR Card is blocked. Please contact store 7999697974.',
-        });
-        return;
-      }
-
-      const otp = String(crypto.randomInt(1000, 10000));
-      const otpToken = createNodeOtpToken(mobile, otp);
-      customerOtpStore.set(mobile, {
-        digest: hashCustomerOtp(mobile, otp),
-        expiresAt: now + 5 * 60 * 1000,
-        attempts: 0,
-        lastSentAt: now,
-      });
-
-      res.json({
-        ok: true,
-        cooldownSeconds: 60,
-        expiresInSeconds: 300,
-        isExisting: Boolean(existingCustomer),
-        whatsappOtpCode: otp,
-        otpToken,
-      });
-    } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
-    }
-  });
-
-  app.post('/api/customers/auth', async (req, res) => {
-    try {
-      const name = String(req.body?.name || '').trim();
-      const mobile = String(req.body?.mobile || '').replace(/\D/g, '');
-      const otp = String(req.body?.otp || '').replace(/\D/g, '');
-      const otpToken = String(req.body?.otpToken || '').trim();
+      const address = String(req.body?.address || '').trim();
+      const username = String(req.body?.username || '')
+        .trim()
+        .toLowerCase();
+      const password = String(req.body?.password || '').trim();
       const referralInput = String(req.body?.referralCode || '')
         .trim()
-        .toUpperCase();
+        .toUpperCase()
+        .replace(/[^A-Z0-9-]/g, '');
 
       if (!name || name.length < 2) {
-        res.status(400).json({ error: 'Please enter your full name.' });
+        res.status(400).json({
+          error: 'Please enter your full name (at least 2 characters).',
+        });
         return;
       }
       if (!/^[6-9]\d{9}$/.test(mobile)) {
@@ -916,94 +973,47 @@ Guidelines:
         });
         return;
       }
-      if (!/^\d{4}$/.test(otp)) {
-        res.status(400).json({ error: 'Please enter the 4-digit OTP.' });
+      if (!address || address.length < 5) {
+        res.status(400).json({
+          error:
+            'Please enter your complete delivery address (at least 5 characters).',
+        });
         return;
       }
-
-      const otpEntry = customerOtpStore.get(mobile);
-      if (otpEntry && otpEntry.attempts >= 5) {
-        customerOtpStore.delete(mobile);
-        res.status(429).json({
-          error: 'Too many wrong OTP attempts. Please request a new OTP.',
+      if (!/^[a-z0-9._-]{3,24}$/.test(username)) {
+        res.status(400).json({
+          error:
+            'Username must be 3–24 characters using lowercase letters, numbers, dots, hyphens, or underscores.',
+        });
+        return;
+      }
+      if (!password || password.length < 4 || password.length > 64) {
+        res.status(400).json({
+          error: 'Password must be at least 4 characters long.',
         });
         return;
       }
 
-      let verified = false;
-      if (otpToken) {
-        const tokenStatus = verifyNodeOtpToken(otpToken, mobile, otp);
-        if (tokenStatus === 'expired') {
-          res.status(400).json({
-            error: 'OTP has expired. Please tap "Resend OTP" to get a new code.',
-          });
-          return;
-        }
-        if (tokenStatus === 'wrong_otp') {
-          if (otpEntry) otpEntry.attempts += 1;
-          const remaining = otpEntry ? Math.max(0, 5 - otpEntry.attempts) : 4;
-          res.status(400).json({
-            error: `Incorrect 4-digit OTP. (${remaining} attempts left)`,
-          });
-          return;
-        }
-        if (tokenStatus === 'valid') {
-          verified = true;
-        }
-      }
-
-      if (!verified) {
-        if (!otpEntry || Date.now() > otpEntry.expiresAt) {
-          customerOtpStore.delete(mobile);
-          res.status(400).json({
-            error: 'OTP has expired. Please tap "Resend OTP" to get a new code.',
-          });
-          return;
-        }
-
-        const candidateDigest = Buffer.from(hashCustomerOtp(mobile, otp), 'hex');
-        const expectedDigest = Buffer.from(otpEntry.digest, 'hex');
-        const otpMatches =
-          candidateDigest.length === expectedDigest.length &&
-          crypto.timingSafeEqual(candidateDigest, expectedDigest);
-
-        if (!otpMatches) {
-          otpEntry.attempts += 1;
-          res.status(400).json({
-            error: `Incorrect 4-digit OTP. (${Math.max(0, 5 - otpEntry.attempts)} attempts left)`,
-          });
-          return;
-        }
-      }
-
-      customerOtpStore.delete(mobile);
-
       const db = await refreshFromSupabase();
-      const existingCustomer = db.customers.find((c) => c.mobile === mobile);
-      if (existingCustomer) {
-        if (existingCustomer.isActive === false) {
-          res.status(403).json({
-            error:
-              'This Loyalty QR Card is blocked. Please contact store 7999697974.',
-          });
-          return;
-        }
-        existingCustomer.name = name || existingCustomer.name;
-        if (!existingCustomer.qrId) {
-          existingCustomer.qrId = generateUniqueQrId(db.customers);
-        }
-        if (!existingCustomer.referralCode) {
-          existingCustomer.referralCode = generateUniqueReferralCode(db.customers);
-        }
-        const saved = await upsertCustomerInSupabase(existingCustomer, db);
-        broadcastEvent('customer:updated', saved);
-        res.json({ customer: saved, isNew: false });
+      const existingByMobile = db.customers.find((c) => c.mobile === mobile);
+      if (existingByMobile) {
+        res.status(409).json({
+          error:
+            'This 10-digit mobile number is already registered. Please login instead.',
+        });
         return;
       }
 
-      const qrId = generateUniqueQrId(db.customers);
-      const referralCode = generateUniqueReferralCode(db.customers);
-      db.nextCustomerNumber += 1;
+      const existingByUsername = db.customers.find(
+        (c) => (c.username || '').toLowerCase() === username,
+      );
+      if (existingByUsername) {
+        res.status(409).json({
+          error:
+            'This username is already taken. Please choose another username.',
+        });
+        return;
+      }
 
       const rewardType =
         db.settings.referralRewardType === 'wallet' ? 'wallet' : 'points';
@@ -1019,9 +1029,12 @@ Guidelines:
       let bonusPoints = 50;
       let bonusWallet = 0;
       let referredBy: string | undefined;
+
       if (referralInput) {
         const referrer = db.customers.find(
-          (c) => c.referralCode === referralInput || c.qrId === referralInput,
+          (c) =>
+            c.referralCode.toUpperCase() === referralInput ||
+            c.qrId.toUpperCase() === referralInput,
         );
         if (referrer) {
           if (rewardType === 'wallet') {
@@ -1037,12 +1050,17 @@ Guidelines:
         }
       }
 
+      const passwordHash = hashPin(password);
+      db.nextCustomerNumber += 1;
+
       const newCustomer: Customer = {
         id: crypto.randomUUID(),
         name,
         mobile,
-        qrId,
-        referralCode,
+        username,
+        address,
+        qrId: generateUniqueQrId(db.customers),
+        referralCode: generateUniqueReferralCode(db.customers),
         referredBy,
         points: bonusPoints,
         walletBalance: bonusWallet,
@@ -1052,8 +1070,81 @@ Guidelines:
         isActive: true,
         createdAt: new Date().toISOString(),
       };
-      const savedNew = await upsertCustomerInSupabase(newCustomer, db);
+
+      const savedNew = await upsertCustomerInSupabase(
+        newCustomer,
+        db,
+        passwordHash,
+      );
+      broadcastEvent('customer:updated', savedNew);
       res.status(201).json({ customer: savedNew, isNew: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // --- Customer Login (Username OR 10-digit Mobile + Password) ---
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const rawIdentifier = String(
+        req.body?.identifier || req.body?.username || req.body?.mobile || '',
+      ).trim();
+      const password = String(req.body?.password || '').trim();
+
+      if (!rawIdentifier || !password) {
+        res.status(400).json({
+          error: 'Please enter your Username (or 10-digit Mobile) and Password.',
+        });
+        return;
+      }
+
+      const db = await refreshFromSupabase();
+      const digitsOnly = rawIdentifier.replace(/\D/g, '');
+      const isMobileLookup =
+        /^[6-9]\d{9}$/.test(digitsOnly) &&
+        digitsOnly.length === rawIdentifier.replace(/[\s+-]/g, '').length;
+      const lowerId = rawIdentifier.toLowerCase();
+
+      const customer = db.customers.find((c) => {
+        if (isMobileLookup && c.mobile === digitsOnly) return true;
+        return (
+          (c.username || '').toLowerCase() === lowerId ||
+          c.mobile === rawIdentifier
+        );
+      });
+
+      if (!customer) {
+        res.status(401).json({
+          error: 'Invalid username/mobile number or password.',
+        });
+        return;
+      }
+
+      if (customer.isActive === false) {
+        res.status(403).json({
+          error:
+            'This Loyalty QR Card is blocked. Please contact store 7999697974.',
+        });
+        return;
+      }
+
+      const storedHash = getCustomerPasswordHash(customer.id);
+      if (!storedHash) {
+        res.status(401).json({
+          error:
+            'No password is set for this card yet. Please ask the store owner to reset your password or register a new account.',
+        });
+        return;
+      }
+
+      if (!verifyPinHash(password, storedHash)) {
+        res.status(401).json({
+          error: 'Invalid username/mobile number or password.',
+        });
+        return;
+      }
+
+      res.json({ customer, isNew: false });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
@@ -1694,9 +1785,16 @@ Guidelines:
         .map((t) => `- ${t.category}: ${t.subcategories.join(', ')}`)
         .join('\n');
 
-      const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      if (!process.env.GEMINI_API_KEY) {
+        res.json({
+          unavailable: true,
+          message:
+            'AI auto-fill is busy right now, you can still fill details manually and save',
+        });
+        return;
+      }
+
+      const { text: rawText } = await generateGeminiWithFallback({
         contents: {
           parts: [
             {
@@ -1709,7 +1807,7 @@ Guidelines:
               text: `You are the catalog assistant for "Ravi Mobile & Electronic", Pondi Kala (Beohari), Shahdol, MP.
 Analyze this single product photo carefully and generate complete Indian retail catalog details:
 - title: Catchy Hindi/English product title
-- category: MUST be strictly one of: "Mobiles", "Accessories", "Fashion", "Electronics & Solar"
+- category: MUST be strictly one of: "Mobiles", "Accessories", "Fashion", "Electronics & Solar", "Kids & Toys"
 - subcategory: Pick the closest match from:
 ${taxonomyList}
 - description: Clear 2-sentence Hindi/English (Hinglish) customer-friendly description.
@@ -1719,9 +1817,10 @@ ${taxonomyList}
 - qrDiscountPercent: Suggested Loyalty QR Card extra discount percentage (integer 5 to 25).
 - attributes: Fill category-specific fields (leave inapplicable fields as empty string ""):
   - ramStorage (for Mobiles, e.g. "8GB / 128GB")
-  - battery (for Mobiles, e.g. "5000mAh")
+  - battery (for Mobiles & Kids Toys, e.g. "5000mAh" or "Rechargeable USB")
   - size (for Fashion, e.g. "Free Size" or "42mm")
-  - material (for Fashion, e.g. "Stainless Steel" or "Leather")
+  - ageGroup (for Kids & Toys, e.g. "3+ Years")
+  - material (for Fashion & Kids Toys, e.g. "ABS Plastic" or "Soft Plush")
   - wattageCapacity (for Accessories & Electronics/Solar, e.g. "20000mAh" or "20W")
   - compatibility (for Accessories & Electronics/Solar, e.g. "Universal Type-C" or "12V Solar")
   - color (for all categories, e.g. "Matte Black")
@@ -1748,6 +1847,7 @@ ${taxonomyList}
               ramStorage: { type: Type.STRING },
               battery: { type: Type.STRING },
               size: { type: Type.STRING },
+              ageGroup: { type: Type.STRING },
               material: { type: Type.STRING },
               wattageCapacity: { type: Type.STRING },
               compatibility: { type: Type.STRING },
@@ -1768,10 +1868,7 @@ ${taxonomyList}
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<
-        string,
-        unknown
-      >;
+      const parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
 
       const category = sanitizeCategory(String(parsed.category || 'Accessories'));
       const mrp = Math.max(50, Math.round(Number(parsed.mrp) || 999));
@@ -1790,6 +1887,7 @@ ${taxonomyList}
         'ramStorage',
         'battery',
         'size',
+        'ageGroup',
         'material',
         'wattageCapacity',
         'compatibility',
@@ -1824,11 +1922,11 @@ ${taxonomyList}
       });
     } catch (err) {
       console.error('Gemini Vision analyze error:', err);
-      const message =
-        err instanceof Error
-          ? err.message
-          : 'Failed to analyze product image with Gemini.';
-      res.status(500).json({ error: message });
+      res.json({
+        unavailable: true,
+        message:
+          'AI auto-fill is busy right now, you can still fill details manually and save',
+      });
     }
   });
 
@@ -2116,7 +2214,7 @@ ${taxonomyList}
     }
   });
 
-  // --- Admin QR Card & Wallet Controller ---
+  // --- Admin QR Card, Customer Account & Wallet Controller ---
   app.get('/api/admin/customers', requireAdminAuth, async (req, res) => {
     try {
       const q = String(req.query.q || '').trim().toLowerCase();
@@ -2127,6 +2225,8 @@ ${taxonomyList}
           (c) =>
             c.name.toLowerCase().includes(q) ||
             c.mobile.includes(q) ||
+            (c.username || '').toLowerCase().includes(q) ||
+            (c.address || '').toLowerCase().includes(q) ||
             c.qrId.toLowerCase().includes(q) ||
             c.referralCode.toLowerCase().includes(q),
         );
@@ -2145,6 +2245,8 @@ ${taxonomyList}
     try {
       const name = String(req.body?.name || '').trim();
       const mobile = String(req.body?.mobile || '').replace(/\D/g, '');
+      const address = String(req.body?.address || '').trim();
+      const username = String(req.body?.username || '').trim().toLowerCase();
       const walletBalance = Math.max(
         0,
         Math.round(Number(req.body?.walletBalance) || 0),
@@ -2180,6 +2282,8 @@ ${taxonomyList}
         id: crypto.randomUUID(),
         name,
         mobile,
+        ...(username ? { username } : {}),
+        ...(address ? { address } : {}),
         qrId: generateUniqueQrId(db.customers),
         referralCode: generateUniqueReferralCode(db.customers),
         points,
@@ -2192,6 +2296,34 @@ ${taxonomyList}
       };
       const saved = await upsertCustomerInSupabase(newCustomer, db);
       res.status(201).json({ customer: saved });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/admin/customers/:id/reset-password', requireAdminAuth, async (req, res) => {
+    try {
+      const db = await refreshFromSupabase();
+      const customer = db.customers.find((c) => c.id === req.params.id);
+      if (!customer) {
+        res.status(404).json({ error: 'Customer not found.' });
+        return;
+      }
+      const newPassword = String(req.body?.newPassword || '').trim();
+      if (!newPassword || newPassword.length < 4 || newPassword.length > 64) {
+        res.status(400).json({
+          error: 'New password must be at least 4 characters long.',
+        });
+        return;
+      }
+      const newHash = hashPin(newPassword);
+      const saved = await upsertCustomerInSupabase(customer, db, newHash);
+      broadcastEvent('customer:updated', saved);
+      res.json({
+        ok: true,
+        customer: saved,
+        message: `Password updated for ${saved.name}.`,
+      });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
@@ -2233,6 +2365,22 @@ ${taxonomyList}
       const saved = await upsertCustomerInSupabase(customer, db);
       broadcastEvent('customer:updated', saved);
       res.json({ customer: saved });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/admin/customers/:id', requireAdminAuth, async (req, res) => {
+    try {
+      const db = await refreshFromSupabase();
+      const exists = db.customers.some((c) => c.id === req.params.id);
+      if (!exists) {
+        res.status(404).json({ error: 'Customer not found.' });
+        return;
+      }
+      await deleteCustomerFromSupabase(req.params.id, db);
+      broadcastEvent('customer:deleted', { id: req.params.id });
+      res.json({ ok: true, id: req.params.id });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
@@ -2355,9 +2503,7 @@ ${taxonomyList}
       );
 
       try {
-        const ai = getGeminiClient();
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+        const { text: rawText } = await generateGeminiWithFallback({
           contents: `Evaluate e-commerce COD/UPI order fraud risk for a local electronics store in Pondi Kala (Beohari, Shahdol, MP).
 Order Summary:
 - Order: ${order.orderNumber}, Payment: ${order.paymentMethod}, Subtotal: ₹${order.subtotal}, Total: ₹${order.totalAmount}
@@ -2385,7 +2531,7 @@ Return JSON:
           },
         });
 
-        const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        const parsed = JSON.parse(rawText || '{}') as {
           riskLevel?: string;
           score?: number;
           reasons?: string[];

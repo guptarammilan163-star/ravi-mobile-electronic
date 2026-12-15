@@ -82,13 +82,14 @@ async function drawCircularStoreLogoOnCanvas(
   radius: number,
   logoUrl?: string,
 ): Promise<void> {
-  if (logoUrl) {
+  const effectiveLogoUrl = (logoUrl || '').trim() || '/store-logo.jpg';
+  if (effectiveLogoUrl) {
     try {
       let img: HTMLImageElement;
-      if (logoUrl.startsWith('data:')) {
-        img = await loadImageFromUrl(logoUrl);
+      if (effectiveLogoUrl.startsWith('data:')) {
+        img = await loadImageFromUrl(effectiveLogoUrl);
       } else {
-        const resp = await fetch(logoUrl);
+        const resp = await fetch(effectiveLogoUrl);
         if (!resp.ok) throw new Error('Logo fetch failed');
         const blob = await resp.blob();
         const objUrl = URL.createObjectURL(blob);
@@ -207,6 +208,22 @@ export const LoyaltyCardView: React.FC<LoyaltyCardViewProps> = ({
   const t = getTranslations(language);
   const [downloading, setDownloading] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedRef, setCopiedRef] = useState(false);
+
+  const referralUrl = customer
+    ? `https://ravi-mobile-electronic.pages.dev/?ref=${encodeURIComponent(
+        customer.referralCode,
+      )}`
+    : '';
+
+  const buildReferralShareMessage = () => {
+    if (!customer) return '';
+    const rewardLabel =
+      settings?.referralRewardType === 'wallet'
+        ? `₹${settings?.referralRewardFriend ?? 50} wallet bonus`
+        : `${settings?.referralRewardFriend ?? 50} bonus points`;
+    return `Join Ravi Mobile & Electronic (Pondi Kala, Beohari) and unlock 5%-25% QR Loyalty Profit + ${rewardLabel}! Use my referral code ${customer.referralCode} or register here: ${referralUrl}`;
+  };
 
   const handleCopyId = async (text: string) => {
     try {
@@ -218,18 +235,44 @@ export const LoyaltyCardView: React.FC<LoyaltyCardViewProps> = ({
     }
   };
 
+  const handleCopyReferralLink = async () => {
+    if (!customer) return;
+    const text = buildReferralShareMessage();
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedRef(true);
+      setTimeout(() => setCopiedRef(false), 1800);
+    } catch {
+      // Ignore
+    }
+  };
+
   const shareOnWhatsApp = () => {
     if (!customer) return;
-    const rewardLabel =
-      settings?.referralRewardType === 'wallet'
-        ? `₹${settings?.referralRewardFriend ?? 50} wallet bonus`
-        : `${settings?.referralRewardFriend ?? 50} bonus points`;
-    const text = `Join Ravi Mobile & Electronic (Pondi Kala, Beohari) and unlock 5%-25% QR Loyalty Profit + ${rewardLabel}! Use my referral code ${customer.referralCode} when registering.`;
+    const text = buildReferralShareMessage();
     window.open(
       `https://wa.me/?text=${encodeURIComponent(text)}`,
       '_blank',
       'noopener,noreferrer',
     );
+  };
+
+  const handleNativeShare = async () => {
+    if (!customer) return;
+    const text = buildReferralShareMessage();
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'Ravi Mobile & Electronic · Refer & Earn',
+          text,
+          url: referralUrl,
+        });
+        return;
+      } catch {
+        // Fallback to copy
+      }
+    }
+    await handleCopyReferralLink();
   };
 
   const handleDownloadCardPng = async () => {
@@ -659,7 +702,7 @@ export const LoyaltyCardView: React.FC<LoyaltyCardViewProps> = ({
       </div>
 
       {/* Refer & Earn Card */}
-      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
         <div className="space-y-1">
           <div className="font-semibold text-sm text-slate-900 dark:text-white flex items-center gap-2">
             <Gift className="w-4 h-4 text-rose-600" />
@@ -675,14 +718,47 @@ export const LoyaltyCardView: React.FC<LoyaltyCardViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={shareOnWhatsApp}
-          className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap"
-        >
-          <Share2 className="w-4 h-4" />
-          <span>{t.card.shareWhatsApp}</span>
-        </button>
+        <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono text-blue-700 dark:text-blue-400 break-all">
+          {referralUrl}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleCopyReferralLink()}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-white inline-flex items-center justify-center gap-1.5"
+          >
+            {copiedRef ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Copied Link &amp; Message</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3.5 h-3.5" />
+                <span>{t.profile.copyLink}</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={shareOnWhatsApp}
+            className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+          >
+            <Share2 className="w-4 h-4" />
+            <span>{t.card.shareWhatsApp}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleNativeShare()}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+          >
+            <Share2 className="w-3.5 h-3.5" />
+            <span>Share</span>
+          </button>
+        </div>
       </div>
 
       <div className="flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">

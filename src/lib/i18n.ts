@@ -38,6 +38,7 @@ export interface TranslationBundle {
       Accessories: string;
       Fashion: string;
       'Electronics & Solar': string;
+      'Kids & Toys': string;
       'CSC Services': string;
     };
   };
@@ -150,7 +151,7 @@ const TRANSLATIONS: Record<AppLanguage, TranslationBundle> = {
     category: {
       heading: 'Catalog & CSC Services',
       searchHint: 'Search by text, voice (Hindi/English), or camera photo',
-      searchPlaceholder: 'Search mobile, fan, cooler, solar...',
+      searchPlaceholder: 'Search mobile, fan, cooler, toys, solar...',
       allItems: 'All Items',
       labels: {
         All: 'All',
@@ -158,6 +159,7 @@ const TRANSLATIONS: Record<AppLanguage, TranslationBundle> = {
         Accessories: 'Accessories',
         Fashion: 'Fashion',
         'Electronics & Solar': 'Electronics & Solar',
+        'Kids & Toys': 'Kids & Toys',
         'CSC Services': 'CSC Services',
       },
     },
@@ -209,8 +211,9 @@ const TRANSLATIONS: Record<AppLanguage, TranslationBundle> = {
       signOut: 'Sign Out',
       referEarn: 'Refer & Earn',
       copyLink: 'Copy Link',
-      loginRegister: 'Customer Login / Register',
-      loginSub: 'Instantly generates your Unique QR ID & Referral Code.',
+      loginRegister: 'Customer Login / Sign Up',
+      loginSub:
+        'Login with username/mobile & password, or register for your QR Card.',
       createBtn: 'Login / Register',
       policiesSupport: 'Policies & Support',
       policiesTitle: 'Legal Policies & 2-Day Return',
@@ -278,7 +281,7 @@ const TRANSLATIONS: Record<AppLanguage, TranslationBundle> = {
     category: {
       heading: 'उत्पाद व CSC सेवाएं',
       searchHint: 'लिखकर, बोलकर (हिंदी/अंग्रेज़ी) या फोटो से खोजें',
-      searchPlaceholder: 'मोबाइल, पंखा, कूलर, सोलर खोजें...',
+      searchPlaceholder: 'मोबाइल, पंखा, कूलर, खिलौने, सोलर खोजें...',
       allItems: 'सभी सामान',
       labels: {
         All: 'सभी',
@@ -286,6 +289,7 @@ const TRANSLATIONS: Record<AppLanguage, TranslationBundle> = {
         Accessories: 'एक्सेसरीज',
         Fashion: 'फैशन',
         'Electronics & Solar': 'इलेक्ट्रॉनिक्स व सोलर',
+        'Kids & Toys': 'बच्चों के खिलौने',
         'CSC Services': 'CSC सेवाएं',
       },
     },
@@ -336,8 +340,9 @@ const TRANSLATIONS: Record<AppLanguage, TranslationBundle> = {
       signOut: 'लॉग आउट',
       referEarn: 'रेफर करें और कमाएं',
       copyLink: 'लिंक कॉपी करें',
-      loginRegister: 'ग्राहक लॉगिन / नया कार्ड',
-      loginSub: 'तुरंत अपनी यूनिक QR ID और रेफरल कोड प्राप्त करें।',
+      loginRegister: 'ग्राहक लॉगिन / नया रजिस्ट्रेशन',
+      loginSub:
+        'यूज़रनेम/मोबाइल व पासवर्ड से लॉगिन करें या नया QR कार्ड बनाएं।',
       createBtn: 'लॉगिन / रजिस्टर करें',
       policiesSupport: 'नियम और सहायता',
       policiesTitle: 'कानूनी नियम व 2-दिन रिटर्न पॉलिसी',
@@ -405,7 +410,7 @@ const TRANSLATIONS: Record<AppLanguage, TranslationBundle> = {
     category: {
       heading: 'Catalog & CSC Services',
       searchHint: 'Likh kar, bol kar (Hindi/English), ya photo se search karein',
-      searchPlaceholder: 'Mobile, pankha, cooler, solar khojein...',
+      searchPlaceholder: 'Mobile, pankha, cooler, toys, solar khojein...',
       allItems: 'Sab Saman',
       labels: {
         All: 'Sab',
@@ -413,6 +418,7 @@ const TRANSLATIONS: Record<AppLanguage, TranslationBundle> = {
         Accessories: 'Accessories',
         Fashion: 'Fashion',
         'Electronics & Solar': 'Electronics & Solar',
+        'Kids & Toys': 'Kids & Toys',
         'CSC Services': 'CSC Services',
       },
     },
@@ -464,8 +470,9 @@ const TRANSLATIONS: Record<AppLanguage, TranslationBundle> = {
       signOut: 'Sign Out',
       referEarn: 'Refer & Earn',
       copyLink: 'Link Copy Karein',
-      loginRegister: 'Customer Login / Register',
-      loginSub: 'Turant apni Unique QR ID aur Referral Code payein.',
+      loginRegister: 'Customer Login / Sign Up',
+      loginSub:
+        'Username/mobile aur password se login karein ya naya QR Card banayein.',
       createBtn: 'Login / Card Banayein',
       policiesSupport: 'Niyam aur Madad',
       policiesTitle: 'Legal Policies & 2-Day Return',

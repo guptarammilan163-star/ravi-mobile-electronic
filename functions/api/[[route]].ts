@@ -303,7 +303,7 @@ function generateRandomHex(byteLength: number): string {
   return bytesToHex(buf);
 }
 
-function generateRandomOtp4(): string {
+function generateRandomDigits4(): string {
   const arr = new Uint32Array(1);
   const limit = Math.floor(0x100000000 / 9000) * 9000;
   let val = 0;
@@ -312,10 +312,6 @@ function generateRandomOtp4(): string {
     val = arr[0];
   } while (val >= limit);
   return String(1000 + (val % 9000));
-}
-
-function generateRandomDigits4(): string {
-  return generateRandomOtp4();
 }
 
 async function resolveSigningSecret(env: CloudflareEnv): Promise<string> {
@@ -333,7 +329,7 @@ async function resolveSigningSecret(env: CloudflareEnv): Promise<string> {
     .join('|');
   if (!seedMaterial) {
     throw new ApiError(
-      'Missing environment configuration in Cloudflare Pages: configure SUPABASE_URL, SUPABASE_ANON_KEY (or SUPABASE_SERVICE_ROLE_KEY), and OTP_SECRET / ADMIN_SESSION_SECRET.',
+      'Missing environment configuration in Cloudflare Pages: configure SUPABASE_URL, SUPABASE_ANON_KEY (or SUPABASE_SERVICE_ROLE_KEY), and ADMIN_SESSION_SECRET.',
       500,
       'MISSING_ENV',
       'Go to Cloudflare Pages -> Settings -> Environment variables and add SUPABASE_URL and SUPABASE_ANON_KEY (or SUPABASE_SERVICE_ROLE_KEY).',
@@ -358,108 +354,6 @@ async function importHmacKey(
     usage,
   );
 }
-
-async function hmacSha256Hex(secret: string, message: string): Promise<string> {
-  const key = await importHmacKey(secret, ['sign']);
-  const sig = await crypto.subtle.sign('HMAC', key, textEncoder.encode(message));
-  return bytesToHex(new Uint8Array(sig));
-}
-
-async function hashCustomerOtp(
-  secret: string,
-  mobile: string,
-  otp: string,
-): Promise<string> {
-  return hmacSha256Hex(secret, `${mobile}:${otp}`);
-}
-
-async function createOtpChallengeToken(
-  secret: string,
-  mobile: string,
-  otp: string,
-): Promise<{ token: string; digest: string; issuedAt: number; expiresAt: number }> {
-  const issuedAt = Date.now();
-  const expiresAt = issuedAt + 5 * 60 * 1000;
-  const nonce = generateRandomHex(8);
-  const digest = await hashCustomerOtp(secret, `${mobile}:${nonce}`, otp);
-  const payloadBytes = textEncoder.encode(
-    JSON.stringify({
-      scope: 'customer-otp',
-      mobile,
-      nonce,
-      digest,
-      iat: issuedAt,
-      exp: expiresAt,
-    }),
-  );
-  const payload = base64UrlEncode(payloadBytes);
-  const key = await importHmacKey(secret, ['sign']);
-  const sigBuf = await crypto.subtle.sign('HMAC', key, textEncoder.encode(payload));
-  const sig = base64UrlEncode(new Uint8Array(sigBuf));
-  return {
-    token: `${payload}.${sig}`,
-    digest,
-    issuedAt,
-    expiresAt,
-  };
-}
-
-async function verifyOtpChallengeToken(
-  secret: string,
-  token: string,
-  mobile: string,
-  otp: string,
-): Promise<{ status: 'valid' | 'wrong_otp' | 'expired' | 'invalid' }> {
-  const parts = token.split('.');
-  if (parts.length !== 2) return { status: 'invalid' };
-  const [payload, sig] = parts;
-  try {
-    const key = await importHmacKey(secret, ['verify']);
-    const sigBytes = base64UrlDecode(sig);
-    const validSig = await crypto.subtle.verify(
-      'HMAC',
-      key,
-      sigBytes as BufferSource,
-      textEncoder.encode(payload),
-    );
-    if (!validSig) return { status: 'invalid' };
-    const parsed = JSON.parse(textDecoder.decode(base64UrlDecode(payload))) as {
-      scope?: string;
-      mobile?: string;
-      nonce?: string;
-      digest?: string;
-      exp?: number;
-    };
-    if (
-      parsed.scope !== 'customer-otp' ||
-      parsed.mobile !== mobile ||
-      typeof parsed.nonce !== 'string' ||
-      typeof parsed.digest !== 'string' ||
-      typeof parsed.exp !== 'number'
-    ) {
-      return { status: 'invalid' };
-    }
-    if (Date.now() > parsed.exp) {
-      return { status: 'expired' };
-    }
-    const candidateDigest = await hashCustomerOtp(
-      secret,
-      `${mobile}:${parsed.nonce}`,
-      otp,
-    );
-    if (!timingSafeEqualStrings(candidateDigest, parsed.digest)) {
-      return { status: 'wrong_otp' };
-    }
-    return { status: 'valid' };
-  } catch {
-    return { status: 'invalid' };
-  }
-}
-
-const isolateOtpTracker = new Map<
-  string,
-  { lastSentAt: number; attempts: number; lockedUntil: number }
->();
 
 async function createPasscodeToken(secret: string): Promise<string> {
   const exp = Date.now() + 1000 * 60 * 5;
@@ -913,6 +807,7 @@ async function upsertEdgeCustomer(
   env: CloudflareEnv,
   customer: Customer,
   db: EdgeStoreState,
+  passwordHashOverride?: string,
 ): Promise<Customer> {
   const sb = getSupabaseClient(env);
   const id =
@@ -928,10 +823,20 @@ async function upsertEdgeCustomer(
     customer.referralCode?.trim() ||
     `RAVI${Math.floor(1000 + Math.random() * 9000)}`;
 
+  const existingExtra = db.customerExtras[id];
+  const resolvedUsername =
+    customer.username?.trim().toLowerCase() || existingExtra?.username;
+  const resolvedAddress = customer.address?.trim() || existingExtra?.address;
+  const resolvedPasswordHash =
+    passwordHashOverride ?? existingExtra?.passwordHash;
+
   db.customerExtras[id] = {
     qrId: ensuredQrId,
     points: customer.points ?? 50,
     totalSavings: customer.totalSavings ?? 0,
+    ...(resolvedUsername ? { username: resolvedUsername } : {}),
+    ...(resolvedAddress ? { address: resolvedAddress } : {}),
+    ...(resolvedPasswordHash ? { passwordHash: resolvedPasswordHash } : {}),
   };
 
   const { data, error } = await sb
@@ -1271,6 +1176,25 @@ function buildSmartFallbackReply(
   return `Namaste! Ravi Mobile & Electronic (Pondi Kala, Shahdol) me aapka swagat hai. Hamare paas Android/Keypad phones (${sampleItems}), accessories, fashion, pankha, cooler, solar, 0% mobile finance aur CSC services sab uplabdh hain—QR Card se 5%–25% chhoot ke saath! Call/WhatsApp: 7999697974.`;
 }
 
+const GEMINI_FALLBACK_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+];
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableGeminiError(status: number, message: string): boolean {
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  return /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|overloaded|high demand|try again/i.test(
+    message,
+  );
+}
+
 async function callGeminiRest(
   apiKey: string,
   model: string,
@@ -1289,7 +1213,11 @@ async function callGeminiRest(
   });
   if (!resp.ok) {
     const errText = await resp.text();
-    throw new Error(`Gemini API error (${resp.status}): ${errText}`);
+    const err = new Error(`Gemini API error (${resp.status}): ${errText}`) as Error & {
+      status?: number;
+    };
+    err.status = resp.status;
+    throw err;
   }
   const data = (await resp.json()) as {
     candidates?: Array<{
@@ -1302,6 +1230,48 @@ async function callGeminiRest(
       .join('')
       .trim() || '';
   return text;
+}
+
+async function callGeminiWithFallback(
+  apiKey: string,
+  body: Record<string, unknown>,
+  models: string[] = GEMINI_FALLBACK_MODELS,
+  maxRetriesPerModel = 3,
+): Promise<{ text: string; model: string }> {
+  let lastError: Error = new Error('Gemini service is temporarily unavailable.');
+
+  for (const model of models) {
+    for (let attempt = 0; attempt < maxRetriesPerModel; attempt++) {
+      try {
+        const text = await callGeminiRest(apiKey, model, body);
+        if (text) {
+          return { text, model };
+        }
+        lastError = new Error(`Empty response from ${model}`);
+      } catch (err) {
+        const e = err instanceof Error ? err : new Error(String(err));
+        const status =
+          typeof (err as { status?: unknown })?.status === 'number'
+            ? (err as { status: number }).status
+            : 0;
+        lastError = e;
+
+        // If 404 model not found, jump immediately to next fallback model
+        if (status === 404) {
+          break;
+        }
+        // Retry transient 503/429/overload errors with short exponential backoff
+        if (isRetryableGeminiError(status, e.message) && attempt < maxRetriesPerModel - 1) {
+          await sleepMs(350 * (attempt + 1));
+          continue;
+        }
+        // Exhausted retries for this model or non-retryable error -> try next model
+        break;
+      }
+    }
+  }
+
+  throw lastError;
 }
 
 async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
@@ -1368,6 +1338,157 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       });
     }
 
+    // 2b. Dynamic PWA Icon & Manifest (uses uploaded store logo or static fallback)
+    if (method === 'GET' && pathname === '/api/pwa-icon') {
+      const sizeParam = url.searchParams.get('size') || '512';
+      let logoUrl = '';
+      try {
+        const db = await loadEdgeStore(env);
+        logoUrl = (db.settings.logoUrl || '').trim();
+      } catch {
+        logoUrl = '';
+      }
+
+      const dataMatch = /^data:(image\/(?:png|jpeg|jpg|webp|svg\+xml));base64,([A-Za-z0-9+/=\s]+)$/i.exec(
+        logoUrl,
+      );
+      if (dataMatch) {
+        const rawMime = dataMatch[1].toLowerCase();
+        const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+        const cleanB64 = dataMatch[2].replace(/\s+/g, '');
+        const binary = atob(cleanB64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return new Response(bytes, {
+          status: 200,
+          headers: {
+            'Content-Type': mimeType,
+            'Cache-Control': 'public, max-age=300',
+          },
+        });
+      }
+
+      if (logoUrl.startsWith('https://') || logoUrl.startsWith('http://')) {
+        try {
+          const upstream = await fetch(logoUrl);
+          if (upstream.ok) {
+            const buf = await upstream.arrayBuffer();
+            const contentType =
+              upstream.headers.get('content-type') || 'image/png';
+            return new Response(buf, {
+              status: 200,
+              headers: {
+                'Content-Type': contentType,
+                'Cache-Control': 'public, max-age=300',
+              },
+            });
+          }
+        } catch {
+          // Fall back to static asset below
+        }
+      }
+
+      const fallbackPath =
+        sizeParam === '180'
+          ? '/apple-touch-icon.png'
+          : sizeParam === '192'
+          ? '/pwa-192x192.png'
+          : '/pwa-512x512.png';
+      return Response.redirect(new URL(fallbackPath, url.origin).toString(), 302);
+    }
+
+    if (method === 'GET' && pathname === '/api/manifest.json') {
+      let logoUrl = '';
+      try {
+        const db = await loadEdgeStore(env);
+        logoUrl = (db.settings.logoUrl || '').trim();
+      } catch {
+        logoUrl = '';
+      }
+
+      let logoHash = 'default';
+      if (logoUrl) {
+        let h = 2166136261;
+        for (let i = 0; i < logoUrl.length; i++) {
+          h ^= logoUrl.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        logoHash = (h >>> 0).toString(36);
+      }
+
+      const dataMatch = /^data:(image\/(?:png|jpeg|jpg|webp|svg\+xml));base64,/i.exec(
+        logoUrl,
+      );
+      const detectedMime = dataMatch
+        ? dataMatch[1].toLowerCase() === 'image/jpg'
+          ? 'image/jpeg'
+          : dataMatch[1].toLowerCase()
+        : 'image/png';
+
+      const icons = logoUrl
+        ? [
+            {
+              src: `/api/pwa-icon?size=192&v=${logoHash}`,
+              sizes: '192x192',
+              type: detectedMime,
+              purpose: 'any',
+            },
+            {
+              src: `/api/pwa-icon?size=512&v=${logoHash}`,
+              sizes: '512x512',
+              type: detectedMime,
+              purpose: 'any',
+            },
+          ]
+        : [
+            {
+              src: '/pwa-192x192.png',
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: '/pwa-512x512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: '/pwa-maskable-512x512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+          ];
+
+      return new Response(
+        JSON.stringify({
+          id: '/',
+          name: 'Ravi Mobile & Electronic',
+          short_name: 'Ravi Mobile',
+          description:
+            'Shop Mobiles, Accessories, Fashion, Electronics & Solar, and Kids & Toys with instant QR Loyalty Discounts at Ravi Mobile & Electronic, Pondi Kala.',
+          start_url: '/',
+          scope: '/',
+          display: 'standalone',
+          orientation: 'portrait-primary',
+          background_color: '#ffffff',
+          theme_color: '#e11d48',
+          categories: ['shopping', 'lifestyle'],
+          icons,
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/manifest+json; charset=utf-8',
+            'Cache-Control': 'no-cache',
+          },
+        },
+      );
+    }
+
     // 3. Public Products
     if (method === 'GET' && pathname === '/api/products') {
       const db = await loadEdgeStore(env);
@@ -1424,48 +1545,55 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         .map((t) => `${t.category}: ${t.subcategories.join(', ')}`)
         .join(' | ');
 
-      const rawText = await callGeminiRest(apiKey, 'gemini-4-hydrogen', {
-        contents: [
-          {
-            parts: [
-              {
-                inlineData: {
-                  mimeType: match[1],
-                  data: match[2],
+      try {
+        const { text: rawText } = await callGeminiWithFallback(apiKey, {
+          contents: [
+            {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: match[1],
+                    data: match[2],
+                  },
                 },
-              },
-              {
-                text: `Identify the product in this customer photo for "Ravi Mobile & Electronic".
+                {
+                  text: `Identify the product in this customer photo for "Ravi Mobile & Electronic".
 Available categories & subcategories: ${taxonomySummary}.
 Return JSON with:
-- detectedLabel: short 2-3 word item name (e.g., "Bluetooth Earbuds", "Android Phone", "Solar Panel")
-- category: exact match from ["Mobiles", "Accessories", "Fashion", "Electronics & Solar"]
+- detectedLabel: short 2-3 word item name (e.g., "Bluetooth Earbuds", "Android Phone", "Solar Panel", "RC Toy Car")
+- category: exact match from ["Mobiles", "Accessories", "Fashion", "Electronics & Solar", "Kids & Toys"]
 - subcategory: closest subcategory from the available list
-- searchKeywords: 1-2 single search words likely to match our catalog titles (e.g. "Bluetooth" or "Solar" or "Watch" or "Power Bank")`,
-              },
-            ],
+- searchKeywords: 1-2 single search words likely to match our catalog titles (e.g. "Bluetooth" or "Solar" or "Watch" or "Toy")`,
+                },
+              ],
+            },
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json',
           },
-        ],
-        generationConfig: {
-          responseMimeType: 'application/json',
-        },
-      });
+        });
 
-      const parsed = JSON.parse(rawText || '{}') as {
-        detectedLabel?: string;
-        category?: string;
-        subcategory?: string;
-        searchKeywords?: string;
-      };
+        const parsed = JSON.parse(rawText || '{}') as {
+          detectedLabel?: string;
+          category?: string;
+          subcategory?: string;
+          searchKeywords?: string;
+        };
 
-      return jsonResponse({
-        match: {
-          detectedLabel: parsed.detectedLabel || 'Electronic Item',
-          category: sanitizeCategory(parsed.category || 'Accessories'),
-          subcategory: parsed.subcategory || '',
-          searchKeywords: parsed.searchKeywords || '',
-        },
-      });
+        return jsonResponse({
+          match: {
+            detectedLabel: parsed.detectedLabel || 'Electronic Item',
+            category: sanitizeCategory(parsed.category || 'Accessories'),
+            subcategory: parsed.subcategory || '',
+            searchKeywords: parsed.searchKeywords || '',
+          },
+        });
+      } catch {
+        return jsonResponse(
+          { error: 'AI Visual Search is temporarily busy. Please search by text or voice.' },
+          503,
+        );
+      }
     }
 
     // 6. Customer AI Chatbot
@@ -1539,18 +1667,19 @@ Guidelines:
           parts: [{ text: m.text }],
         }));
 
-        for (const modelName of ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']) {
-          try {
-            const reply = await callGeminiRest(apiKey, modelName, {
+        try {
+          const { text: reply, model: usedModel } = await callGeminiWithFallback(
+            apiKey,
+            {
               systemInstruction: { parts: [{ text: systemPrompt }] },
               contents,
-            });
-            if (reply) {
-              return jsonResponse({ reply, source: modelName });
-            }
-          } catch {
-            // Fall through to next model or deterministic fallback
+            },
+          );
+          if (reply) {
+            return jsonResponse({ reply, source: usedModel });
           }
+        } catch {
+          // Fall through to deterministic store fallback
         }
       }
 
@@ -1560,14 +1689,26 @@ Guidelines:
       });
     }
 
-    // 7. Customer 4-Digit Mobile OTP Send
-    if (method === 'POST' && pathname === '/api/customers/otp/send') {
+    // 7. Customer Registration (Real Account with Mandatory Fields & PBKDF2 Password)
+    if (method === 'POST' && pathname === '/api/auth/register') {
       const body = await readJsonBody(request);
       const name = String(body.name || '').trim();
       const mobile = String(body.mobile || '').replace(/\D/g, '');
+      const address = String(body.address || '').trim();
+      const username = String(body.username || '')
+        .trim()
+        .toLowerCase();
+      const password = String(body.password || '').trim();
+      const referralInput = String(body.referralCode || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9-]/g, '');
 
       if (!name || name.length < 2) {
-        return jsonResponse({ error: 'Please enter your full name.' }, 400);
+        return jsonResponse(
+          { error: 'Please enter your full name (at least 2 characters).' },
+          400,
+        );
       }
       if (!/^[6-9]\d{9}$/.test(mobile)) {
         return jsonResponse(
@@ -1578,37 +1719,150 @@ Guidelines:
           400,
         );
       }
-
-      const sb = getSupabaseClient(env);
-      const secret = await resolveSigningSecret(env);
-      const now = Date.now();
-
-      const isolateEntry = isolateOtpTracker.get(mobile);
-      if (isolateEntry && now - isolateEntry.lastSentAt < 50_000) {
-        const waitSec = Math.ceil((50_000 - (now - isolateEntry.lastSentAt)) / 1000);
+      if (!address || address.length < 5) {
+        return jsonResponse(
+          { error: 'Please enter your complete delivery address (at least 5 characters).' },
+          400,
+        );
+      }
+      if (!/^[a-z0-9._-]{3,24}$/.test(username)) {
         return jsonResponse(
           {
-            error: `Please wait ${waitSec}s before requesting another OTP.`,
-            retryAfterSeconds: waitSec,
+            error:
+              'Username must be 3–24 characters using lowercase letters, numbers, dots, hyphens, or underscores.',
           },
-          429,
+          400,
+        );
+      }
+      if (!password || password.length < 4 || password.length > 64) {
+        return jsonResponse(
+          { error: 'Password must be at least 4 characters long.' },
+          400,
         );
       }
 
-      const { data: existingRow, error: lookupErr } = await sb
-        .from('customers')
-        .select('id, name, phone, unique_qr_id, referral_code, is_blocked')
-        .eq('phone', mobile)
-        .maybeSingle();
-      if (lookupErr) {
-        throwSupabaseError(
-          'Failed checking customer mobile in Supabase',
-          lookupErr,
-          getSupabaseHostname(env),
+      const db = await loadEdgeStore(env);
+      const existingByMobile = db.customers.find((c) => c.mobile === mobile);
+      if (existingByMobile) {
+        return jsonResponse(
+          {
+            error:
+              'This 10-digit mobile number is already registered. Please login instead.',
+          },
+          409,
         );
       }
 
-      if (existingRow && existingRow.is_blocked === true) {
+      const existingByUsername = db.customers.find(
+        (c) => (c.username || '').toLowerCase() === username,
+      );
+      if (existingByUsername) {
+        return jsonResponse(
+          {
+            error:
+              'This username is already taken. Please choose another username.',
+          },
+          409,
+        );
+      }
+
+      const rewardType =
+        db.settings.referralRewardType === 'wallet' ? 'wallet' : 'points';
+      const referrerAmt = Math.max(
+        0,
+        Math.round(db.settings.referralRewardReferrer ?? 100),
+      );
+      const friendAmt = Math.max(
+        0,
+        Math.round(db.settings.referralRewardFriend ?? 50),
+      );
+
+      let bonusPoints = 50;
+      let bonusWallet = 0;
+      let referredBy: string | undefined;
+
+      if (referralInput) {
+        const referrer = db.customers.find(
+          (c) =>
+            c.referralCode.toUpperCase() === referralInput ||
+            c.qrId.toUpperCase() === referralInput,
+        );
+        if (referrer) {
+          if (rewardType === 'wallet') {
+            referrer.walletBalance = (referrer.walletBalance || 0) + referrerAmt;
+            bonusWallet += friendAmt;
+          } else {
+            referrer.points += referrerAmt;
+            bonusPoints += friendAmt;
+          }
+          referredBy = referrer.referralCode;
+          await upsertEdgeCustomer(env, referrer, db);
+        }
+      }
+
+      const passwordHash = await hashPinPbkdf2(password);
+      db.nextCustomerNumber += 1;
+
+      const newCustomer: Customer = {
+        id: crypto.randomUUID(),
+        name,
+        mobile,
+        username,
+        address,
+        qrId: generateUniqueQrId(db.customers),
+        referralCode: generateUniqueReferralCode(db.customers),
+        referredBy,
+        points: bonusPoints,
+        walletBalance: bonusWallet,
+        tierPercent: 5,
+        visitsCount: 0,
+        totalSavings: 0,
+        isActive: true,
+        createdAt: new Date().toISOString(),
+      };
+
+      const savedNew = await upsertEdgeCustomer(
+        env,
+        newCustomer,
+        db,
+        passwordHash,
+      );
+      return jsonResponse({ customer: savedNew, isNew: true }, 201);
+    }
+
+    // 8. Customer Login (Username OR 10-digit Mobile + Password)
+    if (method === 'POST' && pathname === '/api/auth/login') {
+      const body = await readJsonBody(request);
+      const rawIdentifier = String(
+        body.identifier || body.username || body.mobile || '',
+      ).trim();
+      const password = String(body.password || '').trim();
+
+      if (!rawIdentifier || !password) {
+        return jsonResponse(
+          { error: 'Please enter your Username (or 10-digit Mobile) and Password.' },
+          400,
+        );
+      }
+
+      const db = await loadEdgeStore(env);
+      const digitsOnly = rawIdentifier.replace(/\D/g, '');
+      const isMobileLookup = /^[6-9]\d{9}$/.test(digitsOnly) && digitsOnly.length === rawIdentifier.replace(/[\s+-]/g, '').length;
+      const lowerId = rawIdentifier.toLowerCase();
+
+      const customer = db.customers.find((c) => {
+        if (isMobileLookup && c.mobile === digitsOnly) return true;
+        return (c.username || '').toLowerCase() === lowerId || c.mobile === rawIdentifier;
+      });
+
+      if (!customer) {
+        return jsonResponse(
+          { error: 'Invalid username/mobile number or password.' },
+          401,
+        );
+      }
+
+      if (customer.isActive === false) {
         return jsonResponse(
           {
             error:
@@ -1618,486 +1872,26 @@ Guidelines:
         );
       }
 
-      const otp = generateRandomOtp4();
-      const challenge = await createOtpChallengeToken(secret, mobile, otp);
-
-      isolateOtpTracker.set(mobile, {
-        lastSentAt: now,
-        attempts: 0,
-        lockedUntil: 0,
-      });
-
-      // Best-effort non-fatal persistence in store_settings.pendingOtps
-      try {
-        const { data: settingsRow } = await sb
-          .from('store_settings')
-          .select('*')
-          .eq('id', 1)
-          .maybeSingle();
-        if (settingsRow) {
-          const { settings, meta } = mapSettingsRow(
-            settingsRow as Record<string, unknown>,
-          );
-          const pendingOtps: Record<string, PendingOtpMeta> = {
-            ...(meta.pendingOtps ?? {}),
-          };
-          const existingDbOtp = pendingOtps[mobile];
-          if (existingDbOtp && now - existingDbOtp.lastSentAt < 50_000) {
-            const waitSec = Math.ceil(
-              (50_000 - (now - existingDbOtp.lastSentAt)) / 1000,
-            );
-            return jsonResponse(
-              {
-                error: `Please wait ${waitSec}s before requesting another OTP.`,
-                retryAfterSeconds: waitSec,
-              },
-              429,
-            );
-          }
-          const legacyDigest = await hashCustomerOtp(secret, mobile, otp);
-          pendingOtps[mobile] = {
-            digest: legacyDigest,
-            expiresAt: challenge.expiresAt,
-            attempts: 0,
-            lastSentAt: now,
-          };
-          for (const [k, v] of Object.entries(pendingOtps)) {
-            if (!v || v.expiresAt <= now - 60_000) delete pendingOtps[k];
-          }
-          await sb.from('store_settings').upsert(
-            {
-              id: 1,
-              marquee_text: settings.offerTickerText,
-              marquee_active: settings.offerTickerEnabled,
-              hero_banner_url: settings.heroBannerUrl || null,
-              logo_url: settings.logoUrl || null,
-              referral_reward_amount: settings.referralRewardReferrer ?? 100,
-              repairing_items: {
-                ...meta,
-                pendingOtps,
-              },
-            },
-            { onConflict: 'id' },
-          );
-        }
-      } catch {
-        // Non-fatal: stateless HMAC otpToken handles verification cleanly even if store_settings is read-only
-      }
-
-      return jsonResponse({
-        ok: true,
-        cooldownSeconds: 60,
-        expiresInSeconds: 300,
-        isExisting: Boolean(existingRow),
-        whatsappOtpCode: otp,
-        otpToken: challenge.token,
-      });
-    }
-
-    // 8. Customer OTP Verification + Supabase Login/Register
-    if (method === 'POST' && pathname === '/api/customers/auth') {
-      const body = await readJsonBody(request);
-      const name = String(body.name || '').trim();
-      const mobile = String(body.mobile || '').replace(/\D/g, '');
-      const otp = String(body.otp || '').replace(/\D/g, '');
-      const otpToken = String(body.otpToken || '').trim();
-      const referralInput = String(body.referralCode || '')
-        .trim()
-        .toUpperCase()
-        .replace(/[^A-Z0-9-]/g, '');
-
-      if (!name || name.length < 2) {
-        return jsonResponse({ error: 'Please enter your full name.' }, 400);
-      }
-      if (!/^[6-9]\d{9}$/.test(mobile)) {
+      const storedHash = db.customerExtras[customer.id]?.passwordHash;
+      if (!storedHash) {
         return jsonResponse(
           {
             error:
-              'Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.',
+              'No password is set for this card yet. Please ask the store owner to reset your password or register a new account.',
           },
-          400,
+          401,
         );
       }
-      if (!/^\d{4}$/.test(otp)) {
-        return jsonResponse({ error: 'Please enter the 4-digit OTP.' }, 400);
-      }
 
-      const sb = getSupabaseClient(env);
-      const secret = await resolveSigningSecret(env);
-      const now = Date.now();
-
-      const isolateEntry = isolateOtpTracker.get(mobile);
-      if (isolateEntry && isolateEntry.lockedUntil > now) {
+      const passwordOk = await verifyPinEdge(password, storedHash);
+      if (!passwordOk) {
         return jsonResponse(
-          { error: 'Too many wrong OTP attempts. Please request a new OTP.' },
-          429,
+          { error: 'Invalid username/mobile number or password.' },
+          401,
         );
       }
 
-      // Read optional store_settings (non-fatal if missing/restricted)
-      let settingsRow: Record<string, unknown> | null = null;
-      try {
-        const res = await sb
-          .from('store_settings')
-          .select('*')
-          .eq('id', 1)
-          .maybeSingle();
-        if (!res.error && res.data) {
-          settingsRow = res.data as Record<string, unknown>;
-        }
-      } catch {
-        settingsRow = null;
-      }
-
-      const mappedSettings = mapSettingsRow(settingsRow ?? undefined);
-      const meta = { ...mappedSettings.meta };
-      const pendingOtps: Record<string, PendingOtpMeta> = {
-        ...(meta.pendingOtps ?? {}),
-      };
-      const dbOtpEntry = pendingOtps[mobile];
-
-      if (dbOtpEntry && dbOtpEntry.attempts >= 5) {
-        delete pendingOtps[mobile];
-        try {
-          if (settingsRow) {
-            await sb
-              .from('store_settings')
-              .update({ repairing_items: { ...meta, pendingOtps } })
-              .eq('id', 1);
-          }
-        } catch {
-          // ignore
-        }
-        return jsonResponse(
-          { error: 'Too many wrong OTP attempts. Please request a new OTP.' },
-          429,
-        );
-      }
-
-      let otpVerified = false;
-      if (otpToken) {
-        const tokenCheck = await verifyOtpChallengeToken(
-          secret,
-          otpToken,
-          mobile,
-          otp,
-        );
-        if (tokenCheck.status === 'expired') {
-          return jsonResponse(
-            {
-              error: 'OTP has expired. Please tap "Resend OTP" to get a new code.',
-            },
-            400,
-          );
-        }
-        if (tokenCheck.status === 'wrong_otp') {
-          const nextAttempts = (isolateEntry?.attempts ?? 0) + 1;
-          if (nextAttempts >= 5) {
-            isolateOtpTracker.set(mobile, {
-              lastSentAt: isolateEntry?.lastSentAt ?? 0,
-              attempts: 0,
-              lockedUntil: now + 5 * 60 * 1000,
-            });
-            return jsonResponse(
-              { error: 'Too many wrong OTP attempts. Please request a new OTP.' },
-              429,
-            );
-          }
-          isolateOtpTracker.set(mobile, {
-            lastSentAt: isolateEntry?.lastSentAt ?? 0,
-            attempts: nextAttempts,
-            lockedUntil: 0,
-          });
-          if (dbOtpEntry && settingsRow) {
-            dbOtpEntry.attempts += 1;
-            try {
-              await sb
-                .from('store_settings')
-                .update({ repairing_items: { ...meta, pendingOtps } })
-                .eq('id', 1);
-            } catch {
-              // ignore
-            }
-          }
-          return jsonResponse(
-            {
-              error: `Incorrect 4-digit OTP. (${Math.max(0, 5 - nextAttempts)} attempts left)`,
-            },
-            400,
-          );
-        }
-        if (tokenCheck.status === 'valid') {
-          otpVerified = true;
-        }
-      }
-
-      if (!otpVerified) {
-        if (!dbOtpEntry || now > dbOtpEntry.expiresAt) {
-          return jsonResponse(
-            {
-              error: 'OTP has expired. Please tap "Resend OTP" to get a new code.',
-            },
-            400,
-          );
-        }
-        const candidateDigest = await hashCustomerOtp(secret, mobile, otp);
-        if (!timingSafeEqualStrings(candidateDigest, dbOtpEntry.digest)) {
-          dbOtpEntry.attempts += 1;
-          try {
-            if (settingsRow) {
-              await sb
-                .from('store_settings')
-                .update({ repairing_items: { ...meta, pendingOtps } })
-                .eq('id', 1);
-            }
-          } catch {
-            // ignore
-          }
-          return jsonResponse(
-            {
-              error: `Incorrect 4-digit OTP. (${Math.max(0, 5 - dbOtpEntry.attempts)} attempts left)`,
-            },
-            400,
-          );
-        }
-      }
-
-      isolateOtpTracker.delete(mobile);
-      delete pendingOtps[mobile];
-
-      const customerExtras: Record<string, CustomerExtraMeta> = {
-        ...(meta.customerExtras ?? {}),
-      };
-
-      const persistCustomerMetaBestEffort = async () => {
-        if (!settingsRow) return;
-        try {
-          await sb
-            .from('store_settings')
-            .update({
-              repairing_items: {
-                ...meta,
-                pendingOtps,
-                customerExtras,
-              },
-            })
-            .eq('id', 1);
-        } catch {
-          // Non-fatal: core customer record in `customers` table is already saved
-        }
-      };
-
-      const { data: existingRow, error: custLookupErr } = await sb
-        .from('customers')
-        .select('*')
-        .eq('phone', mobile)
-        .maybeSingle();
-      if (custLookupErr) {
-        throwSupabaseError(
-          'Failed reading customers table',
-          custLookupErr,
-          getSupabaseHostname(env),
-        );
-      }
-
-      if (existingRow) {
-        const rowObj = existingRow as Record<string, unknown>;
-        if (rowObj.is_blocked === true) {
-          await persistCustomerMetaBestEffort();
-          return jsonResponse(
-            {
-              error:
-                'This Loyalty QR Card is blocked. Please contact store 7999697974.',
-            },
-            403,
-          );
-        }
-
-        const existingId = String(rowObj.id);
-        const ensuredQrId =
-          typeof rowObj.unique_qr_id === 'string' && rowObj.unique_qr_id.trim()
-            ? rowObj.unique_qr_id.trim()
-            : `RME-${generateRandomDigits4()}`;
-        const ensuredReferral =
-          typeof rowObj.referral_code === 'string' && rowObj.referral_code.trim()
-            ? rowObj.referral_code.trim()
-            : `RAVI${generateRandomDigits4()}`;
-
-        const { data: updatedRow, error: updErr } = await sb
-          .from('customers')
-          .update({
-            name: name || String(rowObj.name || 'Customer'),
-            unique_qr_id: ensuredQrId,
-            referral_code: ensuredReferral,
-          })
-          .eq('id', existingId)
-          .select('*')
-          .single();
-        if (updErr) {
-          throwSupabaseError(
-            'Failed updating existing customer',
-            updErr,
-            getSupabaseHostname(env),
-          );
-        }
-
-        const existingExtra = customerExtras[existingId];
-        customerExtras[existingId] = {
-          qrId: ensuredQrId,
-          points: existingExtra?.points ?? 50,
-          totalSavings: existingExtra?.totalSavings ?? 0,
-        };
-        await persistCustomerMetaBestEffort();
-
-        return jsonResponse({
-          customer: mapCustomerRow(
-            updatedRow as Record<string, unknown>,
-            customerExtras[existingId],
-          ),
-          isNew: false,
-        });
-      }
-
-      // New Customer Registration
-      const rewardType =
-        mappedSettings.settings.referralRewardType === 'wallet'
-          ? 'wallet'
-          : 'points';
-      const referrerAmt = Math.max(
-        0,
-        Math.round(mappedSettings.settings.referralRewardReferrer ?? 100),
-      );
-      const friendAmt = Math.max(
-        0,
-        Math.round(mappedSettings.settings.referralRewardFriend ?? 50),
-      );
-
-      let bonusPoints = 50;
-      let bonusWallet = 0;
-      let referredBy: string | undefined;
-
-      if (referralInput) {
-        let referrerRow: Record<string, unknown> | null = null;
-        const { data: byRef } = await sb
-          .from('customers')
-          .select('*')
-          .eq('referral_code', referralInput)
-          .maybeSingle();
-        if (byRef) {
-          referrerRow = byRef as Record<string, unknown>;
-        } else {
-          const { data: byQr } = await sb
-            .from('customers')
-            .select('*')
-            .eq('unique_qr_id', referralInput)
-            .maybeSingle();
-          if (byQr) referrerRow = byQr as Record<string, unknown>;
-        }
-
-        if (referrerRow) {
-          const refId = String(referrerRow.id);
-          const refExtra = customerExtras[refId] ?? {
-            qrId: String(referrerRow.unique_qr_id || ''),
-            points: 50,
-            totalSavings: 0,
-          };
-          if (rewardType === 'wallet') {
-            const nextWallet =
-              Math.max(0, Math.round(Number(referrerRow.wallet_balance) || 0)) +
-              referrerAmt;
-            await sb
-              .from('customers')
-              .update({ wallet_balance: nextWallet })
-              .eq('id', refId);
-            bonusWallet += friendAmt;
-          } else {
-            refExtra.points += referrerAmt;
-            bonusPoints += friendAmt;
-          }
-          customerExtras[refId] = refExtra;
-          referredBy = String(referrerRow.referral_code || referralInput);
-        }
-      }
-
-      let insertedRow: Record<string, unknown> | null = null;
-      let lastInsertErr: unknown = null;
-
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const newId = crypto.randomUUID();
-        const uniqueQrId = `RME-${generateRandomDigits4()}`;
-        const referralCode = `RAVI${generateRandomDigits4()}`;
-
-        const { data: created, error: insertErr } = await sb
-          .from('customers')
-          .insert({
-            id: newId,
-            name,
-            phone: mobile,
-            unique_qr_id: uniqueQrId,
-            referral_code: referralCode,
-            referred_by: referredBy ?? null,
-            wallet_balance: bonusWallet,
-            custom_discount_percent: 5,
-            total_visits: 0,
-            is_blocked: false,
-            created_at: new Date().toISOString(),
-          })
-          .select('*')
-          .single();
-
-        if (!insertErr && created) {
-          insertedRow = created as Record<string, unknown>;
-          customerExtras[newId] = {
-            qrId: uniqueQrId,
-            points: bonusPoints,
-            totalSavings: 0,
-          };
-          break;
-        }
-
-        lastInsertErr = insertErr;
-        const errCode = insertErr?.code;
-        if (errCode === '23505') {
-          // Check if phone already exists (concurrent login/register)
-          const { data: raceRow } = await sb
-            .from('customers')
-            .select('*')
-            .eq('phone', mobile)
-            .maybeSingle();
-          if (raceRow) {
-            await persistCustomerMetaBestEffort();
-            const rId = String((raceRow as Record<string, unknown>).id);
-            return jsonResponse({
-              customer: mapCustomerRow(
-                raceRow as Record<string, unknown>,
-                customerExtras[rId],
-              ),
-              isNew: false,
-            });
-          }
-          continue; // Retry with fresh unique_qr_id / referral_code
-        }
-        break;
-      }
-
-      if (!insertedRow) {
-        throwSupabaseError(
-          'Failed creating customer in Supabase',
-          lastInsertErr,
-          getSupabaseHostname(env),
-        );
-      }
-
-      await persistCustomerMetaBestEffort();
-
-      const savedId = String(insertedRow.id);
-      return jsonResponse(
-        {
-          customer: mapCustomerRow(insertedRow, customerExtras[savedId]),
-          isNew: true,
-        },
-        201,
-      );
+      return jsonResponse({ customer, isNew: false });
     }
 
     // 9. Customer Lookup by QR ID / Mobile
@@ -2869,7 +2663,7 @@ Guidelines:
       }
     }
 
-    // 16. Admin AI Analyze Product
+    // 16. Admin AI Analyze Product (with 503/429 Retries, Model Fallback & Graceful Manual Mode)
     if (method === 'POST' && pathname === '/api/admin/analyze-product') {
       const body = await readJsonBody(request);
       const imageDataUrl = String(body.imageDataUrl || '');
@@ -2886,10 +2680,11 @@ Guidelines:
 
       const apiKey = env.GEMINI_API_KEY?.trim();
       if (!apiKey) {
-        return jsonResponse(
-          { error: 'GEMINI_API_KEY is not configured in Cloudflare environment.' },
-          500,
-        );
+        return jsonResponse({
+          unavailable: true,
+          message:
+            'AI auto-fill is busy right now, you can still fill details manually and save',
+        });
       }
 
       const db = await loadEdgeStore(env);
@@ -2897,21 +2692,22 @@ Guidelines:
         .map((t) => `- ${t.category}: ${t.subcategories.join(', ')}`)
         .join('\n');
 
-      const rawText = await callGeminiRest(apiKey, 'gemini-4-hydrogen', {
-        contents: [
-          {
-            parts: [
-              {
-                inlineData: {
-                  mimeType: match[1],
-                  data: match[2],
+      try {
+        const { text: rawText } = await callGeminiWithFallback(apiKey, {
+          contents: [
+            {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: match[1],
+                    data: match[2],
+                  },
                 },
-              },
-              {
-                text: `You are the catalog assistant for "Ravi Mobile & Electronic", Pondi Kala (Beohari), Shahdol, MP.
+                {
+                  text: `You are the catalog assistant for "Ravi Mobile & Electronic", Pondi Kala (Beohari), Shahdol, MP.
 Analyze this single product photo carefully and generate complete Indian retail catalog details as JSON with keys:
 - title: Catchy Hindi/English product title
-- category: MUST be strictly one of: "Mobiles", "Accessories", "Fashion", "Electronics & Solar"
+- category: MUST be strictly one of: "Mobiles", "Accessories", "Fashion", "Electronics & Solar", "Kids & Toys"
 - subcategory: Pick the closest match from:
 ${taxonomyList}
 - description: Clear 2-sentence Hindi/English (Hinglish) customer-friendly description.
@@ -2919,66 +2715,74 @@ ${taxonomyList}
 - mrp: Realistic Indian retail MRP in INR (integer).
 - discountPercent: Realistic retail discount percentage (integer 5 to 50).
 - qrDiscountPercent: Suggested Loyalty QR Card extra discount percentage (integer 5 to 25).
-- ramStorage, battery, size, material, wattageCapacity, compatibility, color, warranty (strings, empty if N/A).`,
-              },
-            ],
+- ramStorage, battery, size, ageGroup, material, wattageCapacity, compatibility, color, warranty (strings, empty if N/A).`,
+                },
+              ],
+            },
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json',
           },
-        ],
-        generationConfig: {
-          responseMimeType: 'application/json',
-        },
-      });
+        });
 
-      const parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
-      const category = sanitizeCategory(String(parsed.category || 'Accessories'));
-      const mrp = Math.max(50, Math.round(Number(parsed.mrp) || 999));
-      const discountPercent = Math.min(
-        70,
-        Math.max(0, Math.round(Number(parsed.discountPercent) || 15)),
-      );
-      const price = Math.round(mrp * (1 - discountPercent / 100));
-      const qrDiscountPercent = Math.min(
-        25,
-        Math.max(5, Math.round(Number(parsed.qrDiscountPercent) || 10)),
-      );
+        const parsed = JSON.parse(rawText || '{}') as Record<string, unknown>;
+        const category = sanitizeCategory(String(parsed.category || 'Accessories'));
+        const mrp = Math.max(50, Math.round(Number(parsed.mrp) || 999));
+        const discountPercent = Math.min(
+          70,
+          Math.max(0, Math.round(Number(parsed.discountPercent) || 15)),
+        );
+        const price = Math.round(mrp * (1 - discountPercent / 100));
+        const qrDiscountPercent = Math.min(
+          25,
+          Math.max(5, Math.round(Number(parsed.qrDiscountPercent) || 10)),
+        );
 
-      const attributes: Record<string, string> = {};
-      for (const k of [
-        'ramStorage',
-        'battery',
-        'size',
-        'material',
-        'wattageCapacity',
-        'compatibility',
-        'color',
-        'warranty',
-      ]) {
-        const val = parsed[k];
-        if (typeof val === 'string' && val.trim()) {
-          attributes[k] = val.trim();
+        const attributes: Record<string, string> = {};
+        for (const k of [
+          'ramStorage',
+          'battery',
+          'size',
+          'ageGroup',
+          'material',
+          'wattageCapacity',
+          'compatibility',
+          'color',
+          'warranty',
+        ]) {
+          const val = parsed[k];
+          if (typeof val === 'string' && val.trim()) {
+            attributes[k] = val.trim();
+          }
         }
-      }
 
-      return jsonResponse({
-        suggestion: {
-          title: String(parsed.title || 'Smart Electronic Item'),
-          category,
-          subcategory: String(parsed.subcategory || 'Bluetooth'),
-          description: String(
-            parsed.description ||
-              'Quality tested product available at Ravi Mobile & Electronic.',
-          ),
-          specs:
-            Array.isArray(parsed.specs) && parsed.specs.length > 0
-              ? parsed.specs.slice(0, 5).map(String)
-              : ['Tested Quality', 'Store Warranty Available'],
-          attributes,
-          mrp,
-          price,
-          discountPercent,
-          qrDiscountPercent,
-        },
-      });
+        return jsonResponse({
+          suggestion: {
+            title: String(parsed.title || 'Smart Electronic Item'),
+            category,
+            subcategory: String(parsed.subcategory || 'Bluetooth'),
+            description: String(
+              parsed.description ||
+                'Quality tested product available at Ravi Mobile & Electronic.',
+            ),
+            specs:
+              Array.isArray(parsed.specs) && parsed.specs.length > 0
+                ? parsed.specs.slice(0, 5).map(String)
+                : ['Tested Quality', 'Store Warranty Available'],
+            attributes,
+            mrp,
+            price,
+            discountPercent,
+            qrDiscountPercent,
+          },
+        });
+      } catch {
+        return jsonResponse({
+          unavailable: true,
+          message:
+            'AI auto-fill is busy right now, you can still fill details manually and save',
+        });
+      }
     }
 
     // 17. Admin Products CRUD
@@ -3288,7 +3092,7 @@ ${taxonomyList}
       });
     }
 
-    // 19. Admin Customers GET, POST, PATCH
+    // 19. Admin Customers GET, POST, PATCH, DELETE & Reset Password
     if (method === 'GET' && pathname === '/api/admin/customers') {
       const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
       const db = await loadEdgeStore(env);
@@ -3298,6 +3102,8 @@ ${taxonomyList}
           (c) =>
             c.name.toLowerCase().includes(q) ||
             c.mobile.includes(q) ||
+            (c.username || '').toLowerCase().includes(q) ||
+            (c.address || '').toLowerCase().includes(q) ||
             c.qrId.toLowerCase().includes(q) ||
             c.referralCode.toLowerCase().includes(q),
         );
@@ -3313,6 +3119,8 @@ ${taxonomyList}
       const body = await readJsonBody(request);
       const name = String(body.name || '').trim();
       const mobile = String(body.mobile || '').replace(/\D/g, '');
+      const address = String(body.address || '').trim();
+      const username = String(body.username || '').trim().toLowerCase();
       const walletBalance = Math.max(
         0,
         Math.round(Number(body.walletBalance) || 0),
@@ -3347,6 +3155,8 @@ ${taxonomyList}
         id: crypto.randomUUID(),
         name,
         mobile,
+        ...(username ? { username } : {}),
+        ...(address ? { address } : {}),
         qrId: generateUniqueQrId(db.customers),
         referralCode: generateUniqueReferralCode(db.customers),
         points,
@@ -3361,43 +3171,81 @@ ${taxonomyList}
       return jsonResponse({ customer: saved }, 201);
     }
 
-    if (method === 'PATCH' && pathname.startsWith('/api/admin/customers/')) {
-      const id = decodeURIComponent(
-        pathname.slice('/api/admin/customers/'.length),
-      );
+    if (pathname.startsWith('/api/admin/customers/')) {
+      const rest = pathname.slice('/api/admin/customers/'.length);
+      const [rawId, subAction] = rest.split('/');
+      const id = decodeURIComponent(rawId || '');
       const db = await loadEdgeStore(env);
       const customer = db.customers.find((c) => c.id === id);
+
       if (!customer) {
         return jsonResponse({ error: 'Customer not found.' }, 404);
       }
-      const body = await readJsonBody(request);
-      if (typeof body.walletDelta === 'number') {
-        customer.walletBalance = Math.max(
-          0,
-          Math.round((customer.walletBalance || 0) + body.walletDelta),
-        );
-      } else if (typeof body.walletBalance === 'number') {
-        customer.walletBalance = Math.max(0, Math.round(body.walletBalance));
+
+      if (method === 'POST' && subAction === 'reset-password') {
+        const body = await readJsonBody(request);
+        const newPassword = String(body.newPassword || '').trim();
+        if (!newPassword || newPassword.length < 4 || newPassword.length > 64) {
+          return jsonResponse(
+            { error: 'New password must be at least 4 characters long.' },
+            400,
+          );
+        }
+        const newHash = await hashPinPbkdf2(newPassword);
+        const saved = await upsertEdgeCustomer(env, customer, db, newHash);
+        return jsonResponse({
+          ok: true,
+          customer: saved,
+          message: `Password updated for ${saved.name}.`,
+        });
       }
-      if (typeof body.pointsDelta === 'number') {
-        customer.points = Math.max(
-          0,
-          Math.round((customer.points || 0) + body.pointsDelta),
-        );
-      } else if (typeof body.points === 'number') {
-        customer.points = Math.max(0, Math.round(body.points));
+
+      if (method === 'PATCH' && !subAction) {
+        const body = await readJsonBody(request);
+        if (typeof body.walletDelta === 'number') {
+          customer.walletBalance = Math.max(
+            0,
+            Math.round((customer.walletBalance || 0) + body.walletDelta),
+          );
+        } else if (typeof body.walletBalance === 'number') {
+          customer.walletBalance = Math.max(0, Math.round(body.walletBalance));
+        }
+        if (typeof body.pointsDelta === 'number') {
+          customer.points = Math.max(
+            0,
+            Math.round((customer.points || 0) + body.pointsDelta),
+          );
+        } else if (typeof body.points === 'number') {
+          customer.points = Math.max(0, Math.round(body.points));
+        }
+        if (typeof body.tierPercent === 'number') {
+          customer.tierPercent = Math.min(
+            25,
+            Math.max(5, Math.round(body.tierPercent)),
+          );
+        }
+        if (typeof body.isActive === 'boolean') {
+          customer.isActive = body.isActive;
+        }
+        const saved = await upsertEdgeCustomer(env, customer, db);
+        return jsonResponse({ customer: saved });
       }
-      if (typeof body.tierPercent === 'number') {
-        customer.tierPercent = Math.min(
-          25,
-          Math.max(5, Math.round(body.tierPercent)),
-        );
+
+      if (method === 'DELETE' && !subAction) {
+        const sb = getSupabaseClient(env);
+        const { error } = await sb.from('customers').delete().eq('id', id);
+        if (error) {
+          throwSupabaseError(
+            'Failed deleting customer from Supabase',
+            error,
+            getSupabaseHostname(env),
+          );
+        }
+        delete db.customerExtras[id];
+        db.customers = db.customers.filter((c) => c.id !== id);
+        await saveEdgeSettings(env, db);
+        return jsonResponse({ ok: true, id });
       }
-      if (typeof body.isActive === 'boolean') {
-        customer.isActive = body.isActive;
-      }
-      const saved = await upsertEdgeCustomer(env, customer, db);
-      return jsonResponse({ customer: saved });
     }
 
     // 20. Admin Pincodes POST, PATCH, DELETE
@@ -3529,7 +3377,7 @@ ${taxonomyList}
 
         if (apiKey) {
           try {
-            const rawText = await callGeminiRest(apiKey, 'gemini-4-hydrogen', {
+            const { text: rawText } = await callGeminiWithFallback(apiKey, {
               contents: [
                 {
                   parts: [

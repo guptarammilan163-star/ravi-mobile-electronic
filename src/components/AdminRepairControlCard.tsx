@@ -41,6 +41,9 @@ export const AdminRepairControlCard: React.FC<AdminRepairControlCardProps> = ({
   const [uploadingVideo, setUploadingVideo] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
+  const [confirmAction, setConfirmAction] = useState<'video' | 'card' | null>(
+    null,
+  );
 
   useEffect(() => {
     const next: RepairBannerSettings = {
@@ -161,10 +164,34 @@ export const AdminRepairControlCard: React.FC<AdminRepairControlCardProps> = ({
     try {
       setVideoUrl('');
       await persistRepairBanner({ videoUrl: '' });
-      setStatusMsg('9:16 Video removed. Default preview shown.');
+      setConfirmAction(null);
+      setStatusMsg('9:16 Video deleted. Default preview shown.');
     } catch (err) {
       setStatusMsg(
         err instanceof Error ? err.message : 'Could not remove video.',
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteRepairCard = async () => {
+    setSaving(true);
+    setStatusMsg('');
+    try {
+      setEnabled(false);
+      setVideoUrl('');
+      setVideoEnabled(false);
+      await persistRepairBanner({
+        enabled: false,
+        videoUrl: '',
+        videoEnabled: false,
+      });
+      setConfirmAction(null);
+      setStatusMsg('Mobile Repairing card hidden & video cleared live!');
+    } catch (err) {
+      setStatusMsg(
+        err instanceof Error ? err.message : 'Could not delete repair card.',
       );
     } finally {
       setSaving(false);
@@ -266,12 +293,12 @@ export const AdminRepairControlCard: React.FC<AdminRepairControlCardProps> = ({
               {videoUrl && (
                 <button
                   type="button"
-                  onClick={handleRemoveVideo}
+                  onClick={() => setConfirmAction('video')}
                   disabled={saving || uploadingVideo}
                   className="min-h-[38px] px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800 text-xs font-semibold inline-flex items-center gap-1.5"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>Remove Video</span>
+                  <span>Delete Video</span>
                 </button>
               )}
             </div>
@@ -418,19 +445,65 @@ export const AdminRepairControlCard: React.FC<AdminRepairControlCardProps> = ({
         </div>
       </div>
 
+      {confirmAction && (
+        <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs font-semibold text-rose-800 dark:text-rose-200">
+            Are you sure you want to delete this? (
+            {confirmAction === 'video'
+              ? 'Remove 9:16 Repair Video'
+              : 'Delete & Hide Mobile Repairing Card'}
+            )
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmAction(null)}
+              disabled={saving}
+              className="h-8 px-3 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() =>
+                void (confirmAction === 'video'
+                  ? handleRemoveVideo()
+                  : handleDeleteRepairCard())
+              }
+              className="h-8 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+            >
+              {saving ? 'Deleting...' : 'Yes, Delete'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {statusMsg && (
         <p className="text-xs font-semibold text-blue-700 dark:text-blue-400">
           {statusMsg}
         </p>
       )}
 
-      <button
-        type="submit"
-        disabled={saving || uploadingVideo}
-        className="min-h-[42px] px-5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs sm:text-sm font-semibold transition-colors"
-      >
-        {saving ? 'Saving...' : 'Save Mobile Repairing & Video'}
-      </button>
+      <div className="flex flex-wrap items-center gap-2.5">
+        <button
+          type="submit"
+          disabled={saving || uploadingVideo}
+          className="min-h-[42px] px-5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs sm:text-sm font-semibold transition-colors"
+        >
+          {saving ? 'Saving...' : 'Save Mobile Repairing & Video'}
+        </button>
+
+        <button
+          type="button"
+          disabled={saving || uploadingVideo}
+          onClick={() => setConfirmAction('card')}
+          className="min-h-[42px] px-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100 dark:hover:bg-rose-950 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800 text-xs font-semibold inline-flex items-center gap-1.5"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+          <span>Delete Repair Card</span>
+        </button>
+      </div>
     </form>
   );
 };

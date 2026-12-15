@@ -455,9 +455,35 @@ export async function deletePincodeFromSupabase(
   cachedDb = db;
 }
 
+export function getCustomerPasswordHash(customerId: string): string | undefined {
+  return customerExtrasMap[customerId]?.passwordHash;
+}
+
+export function setCustomerAuthMeta(
+  customerId: string,
+  authMeta: { username?: string; address?: string; passwordHash?: string },
+): void {
+  const existing = customerExtrasMap[customerId];
+  customerExtrasMap[customerId] = {
+    qrId: existing?.qrId || `RME-${Math.floor(1000 + Math.random() * 9000)}`,
+    points: existing?.points ?? 50,
+    totalSavings: existing?.totalSavings ?? 0,
+    ...(authMeta.username ?? existing?.username
+      ? { username: authMeta.username ?? existing?.username }
+      : {}),
+    ...(authMeta.address ?? existing?.address
+      ? { address: authMeta.address ?? existing?.address }
+      : {}),
+    ...(authMeta.passwordHash ?? existing?.passwordHash
+      ? { passwordHash: authMeta.passwordHash ?? existing?.passwordHash }
+      : {}),
+  };
+}
+
 export async function upsertCustomerInSupabase(
   customer: Customer,
   db: StoreDatabase,
+  passwordHashOverride?: string,
 ): Promise<Customer> {
   const sb = getSupabaseServer();
   const id =
@@ -473,10 +499,20 @@ export async function upsertCustomerInSupabase(
     customer.referralCode?.trim() ||
     `RAVI${Math.floor(1000 + Math.random() * 9000)}`;
 
+  const existingExtra = customerExtrasMap[id];
+  const resolvedUsername =
+    customer.username?.trim().toLowerCase() || existingExtra?.username;
+  const resolvedAddress = customer.address?.trim() || existingExtra?.address;
+  const resolvedPasswordHash =
+    passwordHashOverride ?? existingExtra?.passwordHash;
+
   customerExtrasMap[id] = {
     qrId: ensuredQrId,
     points: customer.points ?? 50,
     totalSavings: customer.totalSavings ?? 0,
+    ...(resolvedUsername ? { username: resolvedUsername } : {}),
+    ...(resolvedAddress ? { address: resolvedAddress } : {}),
+    ...(resolvedPasswordHash ? { passwordHash: resolvedPasswordHash } : {}),
   };
 
   const { data, error } = await sb
@@ -517,6 +553,18 @@ export async function upsertCustomerInSupabase(
     : [saved, ...db.customers];
   await saveSettingsToSupabase(db);
   return saved;
+}
+
+export async function deleteCustomerFromSupabase(
+  id: string,
+  db: StoreDatabase,
+): Promise<void> {
+  const sb = getSupabaseServer();
+  const { error } = await sb.from('customers').delete().eq('id', id);
+  if (error) throw error;
+  delete customerExtrasMap[id];
+  db.customers = db.customers.filter((c) => c.id !== id);
+  await saveSettingsToSupabase(db);
 }
 
 function buildOrderItemsJsonb(order: Order) {

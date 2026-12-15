@@ -2,11 +2,13 @@ import React, { useState } from 'react';
 import { Download, PlusSquare, Share, Smartphone, WifiOff, X } from 'lucide-react';
 import type { AppLanguage } from '../lib/i18n.ts';
 import { useOnlineStatus, usePWAInstall } from '../lib/usePWAInstall.ts';
+import { StoreLogo } from './StoreLogo.tsx';
 
 interface GuideModalProps {
   open: boolean;
   isIOS: boolean;
   language: AppLanguage;
+  logoUrl?: string;
   onClose: () => void;
 }
 
@@ -14,6 +16,7 @@ const InstallGuideModal: React.FC<GuideModalProps> = ({
   open,
   isIOS,
   language,
+  logoUrl,
   onClose,
 }) => {
   if (!open) return null;
@@ -31,12 +34,7 @@ const InstallGuideModal: React.FC<GuideModalProps> = ({
       <div className="w-full sm:max-w-md bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-6 shadow-2xl space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
-            <img
-              src="/pwa-192x192.png"
-              alt="Ravi Mobile & Electronic App Icon"
-              referrerPolicy="no-referrer"
-              className="w-12 h-12 rounded-2xl shrink-0 border border-slate-200 dark:border-slate-700"
-            />
+            <StoreLogo logoUrl={logoUrl} sizeClass="w-12 h-12" />
             <div>
               <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
                 {isIOS
@@ -109,10 +107,12 @@ const InstallGuideModal: React.FC<GuideModalProps> = ({
 
 interface PWAInstallBannerProps {
   language?: AppLanguage;
+  logoUrl?: string;
 }
 
 export const PWAInstallBanner: React.FC<PWAInstallBannerProps> = ({
   language = 'en',
+  logoUrl,
 }) => {
   const { isInstallable, isInstalled, isIOS, isDismissed, install, dismiss } =
     usePWAInstall();
@@ -164,12 +164,7 @@ export const PWAInstallBanner: React.FC<PWAInstallBannerProps> = ({
       >
         <div className="flex items-center justify-between gap-2.5 px-3 py-2 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
           <div className="flex items-center gap-2.5 min-w-0">
-            <img
-              src="/pwa-192x192.png"
-              alt="Ravi Mobile & Electronic App Icon"
-              referrerPolicy="no-referrer"
-              className="w-10 h-10 rounded-xl shrink-0 border border-slate-200 dark:border-slate-700 bg-rose-600"
-            />
+            <StoreLogo logoUrl={logoUrl} sizeClass="w-10 h-10" />
             <div className="min-w-0">
               <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
                 {title}
@@ -205,6 +200,7 @@ export const PWAInstallBanner: React.FC<PWAInstallBannerProps> = ({
         open={showGuideModal}
         isIOS={isIOS}
         language={language}
+        logoUrl={logoUrl}
         onClose={() => setShowGuideModal(false)}
       />
     </>
@@ -213,10 +209,12 @@ export const PWAInstallBanner: React.FC<PWAInstallBannerProps> = ({
 
 interface PWAInstallMenuButtonProps {
   language?: AppLanguage;
+  logoUrl?: string;
 }
 
 export const PWAInstallMenuButton: React.FC<PWAInstallMenuButtonProps> = ({
   language = 'en',
+  logoUrl,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showGuideModal, setShowGuideModal] = useState(false);
@@ -262,6 +260,7 @@ export const PWAInstallMenuButton: React.FC<PWAInstallMenuButtonProps> = ({
         open={showGuideModal}
         isIOS={isIOS}
         language={language}
+        logoUrl={logoUrl}
         onClose={() => setShowGuideModal(false)}
       />
     </>

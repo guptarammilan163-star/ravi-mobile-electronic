@@ -2,7 +2,8 @@ export type MainCategory =
   | 'Mobiles'
   | 'Accessories'
   | 'Fashion'
-  | 'Electronics & Solar';
+  | 'Electronics & Solar'
+  | 'Kids & Toys';
 
 export type OrderStatus =
   | 'Order Placed'
@@ -156,6 +157,8 @@ export interface Customer {
   id: string;
   name: string;
   mobile: string;
+  username?: string;
+  address?: string;
   qrId: string; // e.g. RME-1001
   referralCode: string; // e.g. RAVI-1001
   referredBy?: string;
@@ -266,6 +269,16 @@ export const DEFAULT_CATEGORY_TAXONOMY: CategoryTaxonomy[] = [
       'Electrical Wires (बिजली तार)',
     ],
   },
+  {
+    category: 'Kids & Toys',
+    subcategories: [
+      'Remote Control Toys',
+      'Teddy & Soft Toys',
+      'Educational Games',
+      'Kids Watches & Cycles',
+      'Kids Gadgets & Gifts',
+    ],
+  },
 ];
 
 export const ORDER_STATUS_STEPS: OrderStatus[] = [
@@ -342,6 +355,26 @@ export function getCategoryAttributeFields(
         label: 'Material',
         placeholder: 'e.g. Stainless Steel / Leather',
       },
+    ];
+  }
+  if (category === 'Kids & Toys') {
+    return [
+      {
+        key: 'ageGroup',
+        label: 'Age Group',
+        placeholder: 'e.g. 3+ Years / 5-10 Years',
+      },
+      {
+        key: 'material',
+        label: 'Material',
+        placeholder: 'e.g. ABS Plastic / Soft Plush',
+      },
+      {
+        key: 'battery',
+        label: 'Battery / Power',
+        placeholder: 'e.g. Rechargeable USB / AA Cells',
+      },
+      { key: 'color', label: 'Color', placeholder: 'e.g. Multicolor / Red & Blue' },
     ];
   }
   return [

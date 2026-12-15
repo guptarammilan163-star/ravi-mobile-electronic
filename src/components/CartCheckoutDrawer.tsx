@@ -70,6 +70,7 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
     if (customer) {
       setCustomerName((prev) => prev || customer.name);
       setMobile((prev) => prev || customer.mobile);
+      setAddress((prev) => prev || customer.address || '');
       if (!qrInput) {
         setQrInput(customer.qrId);
         setVerifiedQrCustomer(customer);

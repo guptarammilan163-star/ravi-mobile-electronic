@@ -23,6 +23,9 @@ export interface CustomerExtraMeta {
   qrId: string;
   points: number;
   totalSavings: number;
+  username?: string;
+  address?: string;
+  passwordHash?: string;
 }
 
 export interface ProductExtraMeta {
@@ -61,10 +64,15 @@ export interface StoreSettingsMetaJson {
 }
 
 export function sanitizeCategory(raw: string): MainCategory {
+  const normalized = String(raw || '').trim().toLowerCase();
   const matched = DEFAULT_CATEGORY_TAXONOMY.find(
-    (c) => c.category.toLowerCase() === String(raw || '').trim().toLowerCase(),
+    (c) => c.category.toLowerCase() === normalized,
   );
-  return matched ? matched.category : 'Accessories';
+  if (matched) return matched.category;
+  if (normalized.includes('kid') || normalized.includes('toy')) {
+    return 'Kids & Toys';
+  }
+  return 'Accessories';
 }
 
 export function parseStoreSettingsMeta(raw: unknown): StoreSettingsMetaJson {
@@ -205,11 +213,23 @@ export function mapCustomerRow(
     rawQr ||
     extra?.qrId ||
     `RME-${phone.slice(-4) || id.slice(0, 4).toUpperCase()}`;
+  const username =
+    extra?.username ||
+    (typeof row.username === 'string' && row.username.trim()
+      ? row.username.trim().toLowerCase()
+      : undefined);
+  const address =
+    extra?.address ||
+    (typeof row.address === 'string' && row.address.trim()
+      ? row.address.trim()
+      : undefined);
 
   return {
     id,
     name: String(row.name || 'Customer'),
     mobile: phone,
+    ...(username ? { username } : {}),
+    ...(address ? { address } : {}),
     qrId,
     referralCode,
     referredBy: row.referred_by ? String(row.referred_by) : undefined,

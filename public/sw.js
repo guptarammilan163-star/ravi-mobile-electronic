@@ -1,12 +1,13 @@
-const CACHE_NAME = 'ravi-mobile-pwa-v1';
+const CACHE_NAME = 'ravi-mobile-pwa-v3';
 
 const APP_SHELL_URLS = [
   '/',
   '/index.html',
   '/manifest.json',
-  '/icon.svg',
+  '/store-logo.jpg',
   '/pwa-192x192.png',
   '/pwa-512x512.png',
+  '/pwa-maskable-512x512.png',
   '/apple-touch-icon.png',
 ];
 

@@ -72,20 +72,19 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
         </div>
 
-        {/* Center: Two-line Store Title */}
+        {/* Center: Equal-Size Two-Line Red & Blue Store Title */}
         <button
           type="button"
           onClick={handleBrandTap}
-          className="flex flex-col items-center justify-center leading-none min-w-0 px-1 text-center focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
+          className="flex flex-col items-center justify-center min-w-0 px-0.5 text-center bg-transparent focus-visible:outline-2 focus-visible:outline-blue-600 rounded"
         >
-          <span className="font-display text-sm sm:text-base font-extrabold tracking-tight whitespace-nowrap truncate">
-            <span className="text-rose-600">RAVI </span>
-            <span className="text-blue-700 dark:text-blue-400">MOBILE</span>
+          <span className="font-display text-xs sm:text-base font-black tracking-tight leading-[1.08] whitespace-nowrap">
+            <span className="text-[#DC2626]">RAVI </span>
+            <span className="text-[#2563EB]">MOBILE</span>
           </span>
-          <span className="mt-0.5 px-2 py-0.5 rounded-md bg-slate-900 dark:bg-slate-900 border border-amber-400/70 shadow-xs inline-flex items-center justify-center">
-            <span className="text-[9.5px] sm:text-[10.5px] font-black tracking-[0.26em] bg-gradient-to-r from-[#FACC15] via-amber-300 to-cyan-300 bg-clip-text text-transparent whitespace-nowrap">
-              ELECTRONIC
-            </span>
+          <span className="font-display text-xs sm:text-base font-black tracking-tight leading-[1.08] whitespace-nowrap">
+            <span className="text-[#DC2626]">&amp; </span>
+            <span className="brand-split-gradient">ELECTRONIC</span>
           </span>
         </button>
 

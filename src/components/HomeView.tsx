@@ -4,6 +4,7 @@ import {
   BadgePercent,
   CreditCard,
   FileText,
+  Gamepad2,
   MapPin,
   Phone,
   ShieldCheck,
@@ -61,6 +62,11 @@ const CATEGORY_QUICK_LINKS: {
     category: 'Electronics & Solar',
     subtitle: 'Solar, Fan, Cooler & Wire',
     icon: Sun,
+  },
+  {
+    category: 'Kids & Toys',
+    subtitle: 'Toys, RC Cars & Games',
+    icon: Gamepad2,
   },
   {
     category: 'CSC Services',
@@ -196,7 +202,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-5 gap-1.5 sm:gap-3">
+        <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 sm:gap-3">
           {CATEGORY_QUICK_LINKS.map((item) => {
             const Icon = item.icon;
             const localizedCat =

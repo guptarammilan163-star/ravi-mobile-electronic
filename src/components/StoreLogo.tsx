@@ -1,9 +1,11 @@
-import React, { useId, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 
 interface StoreLogoProps {
   logoUrl?: string;
   sizeClass?: string;
 }
+
+export const DEFAULT_STORE_LOGO_URL = '/store-logo.jpg';
 
 export const StoreLogo: React.FC<StoreLogoProps> = ({
   logoUrl,
@@ -12,13 +14,25 @@ export const StoreLogo: React.FC<StoreLogoProps> = ({
   const uid = useId().replace(/:/g, '');
   const [imgFailed, setImgFailed] = useState(false);
 
-  if (logoUrl && !imgFailed) {
+  const trimmedCustom = (logoUrl || '').trim();
+  const effectiveSrc = trimmedCustom || DEFAULT_STORE_LOGO_URL;
+  const isDefaultOfficialLogo = !trimmedCustom;
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [effectiveSrc]);
+
+  if (effectiveSrc && !imgFailed) {
     return (
       <div
-        className={`${sizeClass} rounded-full p-[2.5px] bg-gradient-to-br from-[#F97316] via-[#DC2626] to-[#1E3A8A] shadow-sm shrink-0 overflow-hidden`}
+        className={
+          isDefaultOfficialLogo
+            ? `${sizeClass} rounded-full shadow-sm shrink-0 overflow-hidden bg-white`
+            : `${sizeClass} rounded-full p-[2.5px] bg-gradient-to-br from-[#F97316] via-[#DC2626] to-[#1E3A8A] shadow-sm shrink-0 overflow-hidden`
+        }
       >
         <img
-          src={logoUrl}
+          src={effectiveSrc}
           alt="रवि मोबाइल एण्ड इलेक्ट्रॉनिक Logo"
           referrerPolicy="no-referrer"
           onError={() => setImgFailed(true)}

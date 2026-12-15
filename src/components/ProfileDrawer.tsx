@@ -52,9 +52,20 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
   if (!open) return null;
   const t = getTranslations(language);
 
+  const referralUrl = customer
+    ? `https://ravi-mobile-electronic.pages.dev/?ref=${encodeURIComponent(
+        customer.referralCode,
+      )}`
+    : '';
+
+  const buildReferralShareMessage = () => {
+    if (!customer) return '';
+    return `Shop Mobiles, Accessories & Solar at Ravi Mobile & Electronic (Pondi Kala, Beohari) and get 5%-25% QR discount! Use my referral code ${customer.referralCode} or register here: ${referralUrl}`;
+  };
+
   const handleCopyReferral = async () => {
     if (!customer) return;
-    const shareText = `Shop at Ravi Mobile & Electronic (Pondi Kala, Beohari) & use referral code ${customer.referralCode} for bonus points!`;
+    const shareText = buildReferralShareMessage();
     try {
       await navigator.clipboard.writeText(shareText);
       setCopied(true);
@@ -66,12 +77,30 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
 
   const handleWhatsAppShare = () => {
     if (!customer) return;
-    const shareText = `Shop Mobiles, Accessories & Solar at Ravi Mobile & Electronic (Pondi Kala, Beohari) and get 5%-25% QR discount! Use my Referral Code: ${customer.referralCode}`;
+    const shareText = buildReferralShareMessage();
     window.open(
       `https://wa.me/?text=${encodeURIComponent(shareText)}`,
       '_blank',
       'noopener,noreferrer',
     );
+  };
+
+  const handleNativeShare = async () => {
+    if (!customer) return;
+    const shareText = buildReferralShareMessage();
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'Ravi Mobile & Electronic · Refer & Earn',
+          text: shareText,
+          url: referralUrl,
+        });
+        return;
+      } catch {
+        // User cancelled or share unsupported -> fallback to copy
+      }
+    }
+    await handleCopyReferral();
   };
 
   return (
@@ -161,11 +190,17 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                   </button>
                 </div>
                 <div className="text-xs font-mono text-slate-600 dark:text-slate-400 tabular-nums">
-                  +91 {customer.mobile} · QR ID:{' '}
+                  +91 {customer.mobile}
+                  {customer.username ? ` · @${customer.username}` : ''} · QR ID:{' '}
                   <span className="font-bold text-slate-900 dark:text-white">
                     {customer.qrId}
                   </span>
                 </div>
+                {customer.address && (
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
+                    {customer.address}
+                  </div>
+                )}
                 <div className="text-xs font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
                   Tier: {customer.tierPercent}% Profit · ₹
                   {(customer.walletBalance ?? 0).toLocaleString('en-IN')} Wallet ·{' '}
@@ -189,11 +224,14 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                     : `${settings?.referralRewardReferrer ?? 100} bonus points`}{' '}
                   per referral.
                 </p>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="p-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-blue-700 dark:text-blue-400 break-all">
+                  {referralUrl}
+                </div>
+                <div className="grid grid-cols-3 gap-2">
                   <button
                     type="button"
-                    onClick={handleCopyReferral}
-                    className="h-10 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                    onClick={() => void handleCopyReferral()}
+                    className="h-10 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1"
                   >
                     {copied ? (
                       <>
@@ -203,17 +241,25 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                     ) : (
                       <>
                         <Copy className="w-3.5 h-3.5" />
-                        <span>{t.profile.copyLink}</span>
+                        <span>Copy</span>
                       </>
                     )}
                   </button>
                   <button
                     type="button"
                     onClick={handleWhatsAppShare}
-                    className="h-10 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                    className="h-10 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1"
                   >
                     <Share2 className="w-3.5 h-3.5" />
                     <span>WhatsApp</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleNativeShare()}
+                    className="h-10 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span>Share</span>
                   </button>
                 </div>
               </div>
@@ -260,7 +306,7 @@ export const ProfileDrawer: React.FC<ProfileDrawerProps> = ({
                 </div>
               </div>
             </button>
-            <PWAInstallMenuButton language={language} />
+            <PWAInstallMenuButton language={language} logoUrl={logoUrl} />
           </div>
         </div>
       </div>

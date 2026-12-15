@@ -3,6 +3,7 @@ import {
   BatteryCharging,
   Cable,
   Fan,
+  Gamepad2,
   Glasses,
   Lightbulb,
   Smartphone,
@@ -157,6 +158,21 @@ function SvgIllustration({ kind, title }: { kind: string; title: string }) {
           </div>
           <span className="mt-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">
             ISI Copper Wire (बिजली तार)
+          </span>
+        </div>
+      );
+    case 'svg:kids-toy':
+      return (
+        <div
+          role="img"
+          aria-label={title}
+          className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-amber-50 via-rose-50 to-sky-50 dark:from-slate-800 dark:to-slate-900 p-4"
+        >
+          <div className="w-20 h-20 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center">
+            <Gamepad2 className="w-10 h-10 text-rose-600 dark:text-rose-400" />
+          </div>
+          <span className="mt-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            Kids &amp; Toys Collection
           </span>
         </div>
       );

@@ -28,6 +28,7 @@ import {
 import { QrScannerView } from './components/QrScannerView.tsx';
 import { WishlistDrawer } from './components/WishlistDrawer.tsx';
 import type { AppLanguage } from './lib/i18n.ts';
+import { syncPwaAppIcons } from './lib/pwa-icon-sync.ts';
 import { playOrderAlertChime } from './lib/sound.ts';
 import { getBrowserSupabase } from './lib/supabase-client.ts';
 import { mapOrderRow } from './lib/supabase-mappers.ts';
@@ -167,6 +168,10 @@ export default function App() {
       // Ignore
     }
   }, [language]);
+
+  useEffect(() => {
+    void syncPwaAppIcons(settings.logoUrl);
+  }, [settings.logoUrl]);
 
   useEffect(() => {
     try {
@@ -570,7 +575,7 @@ export default function App() {
         scheduleEnd={settings.offerScheduleEnd}
       />
 
-      <PWAInstallBanner language={language} />
+      <PWAInstallBanner language={language} logoUrl={settings.logoUrl} />
 
       <main>
         {activeTab === 'home' && (

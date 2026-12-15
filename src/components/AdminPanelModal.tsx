@@ -32,6 +32,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Sparkles,
   Trash2,
   Truck,
@@ -55,6 +56,7 @@ import {
   type ServicePincode,
   type StoreSettings,
 } from '../types.ts';
+import { syncPwaAppIcons } from '../lib/pwa-icon-sync.ts';
 import { AdminRepairControlCard } from './AdminRepairControlCard.tsx';
 import { InvoiceModal } from './InvoiceModal.tsx';
 import { ProductVisual } from './ProductVisual.tsx';
@@ -158,6 +160,15 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [newCustMobile, setNewCustMobile] = useState('');
   const [newCustWallet, setNewCustWallet] = useState('0');
   const [newCustTier, setNewCustTier] = useState('5');
+  const [resetPasswordInput, setResetPasswordInput] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [resettingPassword, setResettingPassword] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    detail: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   // --- TAB 3: Order & Delivery & Bill Invoice ---
   const [orderRiskFilter, setOrderRiskFilter] = useState<'all' | 'high-risk'>(
@@ -616,6 +627,65 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     }
   };
 
+  const handleResetCustomerPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCard) return;
+    const trimmed = resetPasswordInput.trim();
+    if (trimmed.length < 4) {
+      setCardMsg('New password must be at least 4 characters long.');
+      return;
+    }
+    setResettingPassword(true);
+    setCardMsg('');
+    try {
+      const res = await fetch(
+        `/api/admin/customers/${selectedCard.id}/reset-password`,
+        {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ newPassword: trimmed }),
+        },
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setCardMsg(data.error || 'Could not reset password.');
+        return;
+      }
+      setResetPasswordInput('');
+      setShowResetPassword(false);
+      setCardMsg(
+        data.message || `Password reset successfully for ${selectedCard.name}.`,
+      );
+    } catch {
+      setCardMsg('Network error resetting customer password.');
+    } finally {
+      setResettingPassword(false);
+    }
+  };
+
+  const handleRequestDeleteCustomer = (cust: Customer) => {
+    setConfirmDialog({
+      title: `Delete Customer "${cust.name}"`,
+      detail: `Remove ${cust.name} (+91 ${cust.mobile}, ${cust.qrId}) permanently from Supabase?`,
+      onConfirm: async () => {
+        setCardMsg('');
+        const res = await fetch(`/api/admin/customers/${cust.id}`, {
+          method: 'DELETE',
+          headers: authHeaders(),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setCardMsg(data.error || 'Could not delete customer.');
+          return;
+        }
+        const remaining = customers.filter((c) => c.id !== cust.id);
+        setCustomers(remaining);
+        setSelectedCard(remaining[0] || null);
+        setCardMsg(`Deleted customer ${cust.name} (${cust.qrId}).`);
+      },
+    });
+  };
+
   // --- AI Product Actions ---
   const handlePhotoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -641,8 +711,12 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         body: JSON.stringify({ imageDataUrl: imagePreview }),
       });
       const data = await res.json();
-      if (!res.ok) {
-        setProductMsg(data.error || 'AI analysis failed.');
+      if (data.unavailable || !res.ok || !data.suggestion) {
+        setProductMsg(
+          data.message ||
+            data.error ||
+            'AI auto-fill is busy right now, you can still fill details manually and save',
+        );
         return;
       }
       const s = data.suggestion;
@@ -659,7 +733,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         'AI auto-filled title, category, smart specs & pricing! Review and click Save.',
       );
     } catch {
-      setProductMsg('Network error during Gemini Vision analysis.');
+      setProductMsg(
+        'AI auto-fill is busy right now, you can still fill details manually and save',
+      );
     } finally {
       setAnalyzing(false);
     }
@@ -768,12 +844,27 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     await onRefreshData();
   };
 
-  const handleDeleteProduct = async (id: string) => {
-    await fetch(`/api/admin/products/${id}`, {
-      method: 'DELETE',
-      headers: authHeaders(),
+  const handleRequestDeleteProduct = (prod: Product) => {
+    setConfirmDialog({
+      title: `Delete Product "${prod.title}"`,
+      detail: 'Remove this product permanently from the Store Catalog & Supabase?',
+      onConfirm: async () => {
+        const res = await fetch(`/api/admin/products/${prod.id}`, {
+          method: 'DELETE',
+          headers: authHeaders(),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setProductMsg(data.error || 'Could not delete product.');
+          return;
+        }
+        if (editingProductId === prod.id) {
+          resetProductForm();
+        }
+        setProductMsg(`Deleted "${prod.title}" from store catalog.`);
+        await onRefreshData();
+      },
     });
-    await onRefreshData();
   };
 
   // --- Category & Campaign Actions ---
@@ -867,6 +958,62 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     } finally {
       setSavingSettings(false);
     }
+  };
+
+  const handleRequestDeleteOfferBanner = () => {
+    setConfirmDialog({
+      title: 'Delete Offer Banner',
+      detail: 'Clear and disable the top scrolling Offer Ticker banner live?',
+      onConfirm: async () => {
+        setCampaignMsg('');
+        const res = await fetch('/api/admin/settings', {
+          method: 'PATCH',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            offerTickerText: '',
+            offerTickerEnabled: false,
+            offerScheduleStart: '',
+            offerScheduleEnd: '',
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setCampaignMsg(data.error || 'Could not delete offer banner.');
+          return;
+        }
+        setTickerText('');
+        setTickerEnabled(false);
+        setOfferStart('');
+        setOfferEnd('');
+        onSettingsUpdated(data.settings);
+        setCampaignMsg('Offer Banner deleted & disabled live!');
+      },
+    });
+  };
+
+  const handleRequestDeleteHeroBanner = () => {
+    setConfirmDialog({
+      title: 'Delete Custom Hero Banner',
+      detail: 'Delete the uploaded custom Hero Banner image from the Home page?',
+      onConfirm: async () => {
+        setCampaignMsg('');
+        const res = await fetch('/api/admin/settings', {
+          method: 'PATCH',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            heroBannerDataUrl: '',
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setCampaignMsg(data.error || 'Could not delete hero banner.');
+          return;
+        }
+        setHeroBannerPreview('');
+        onSettingsUpdated(data.settings);
+        setCampaignMsg('Custom Hero Banner deleted!');
+      },
+    });
   };
 
   // --- Orders & Pincodes ---
@@ -974,7 +1121,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         return;
       }
       onSettingsUpdated(data.settings);
-      setSettingsMsg('Store logo updated live!');
+      void syncPwaAppIcons(data.settings?.logoUrl);
+      setSettingsMsg('Store logo & PWA home screen app icon synced live!');
     } catch {
       setSettingsMsg('Network error saving logo.');
     } finally {
@@ -1022,7 +1170,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     badge?: number;
   }[] = [
     { id: 'overview', label: 'Overview', icon: BarChart3 },
-    { id: 'card', label: 'Card', icon: CreditCard },
+    { id: 'card', label: 'Users & QR', icon: CreditCard },
     {
       id: 'order-delivery',
       label: 'Order & Delivery',
@@ -1409,13 +1557,27 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           )}
                         </div>
                       </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Uploaded store logo automatically updates the Header, Digital QR Card, and Phone Home Screen (PWA) Install Icon.
+                      </p>
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="submit"
                           disabled={savingSettings}
                           className="min-h-[40px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold"
                         >
-                          {savingSettings ? 'Saving...' : 'Save Store Logo'}
+                          {savingSettings ? 'Saving...' : 'Save & Sync App Icon'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void syncPwaAppIcons(logoPreview);
+                            setSettingsMsg('PWA app icon & favicon synced with preview logo!');
+                          }}
+                          className="min-h-[40px] px-3.5 rounded-xl bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-xs font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <Smartphone className="w-3.5 h-3.5" />
+                          <span>Sync App Icon</span>
                         </button>
                         <button
                           type="button"
@@ -1590,7 +1752,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                         type="text"
                         value={cardSearch}
                         onChange={(e) => setCardSearch(e.target.value)}
-                        placeholder="Search by Name, 10-digit Mobile, or QR ID (RME-1001)..."
+                        placeholder="Search Name, Username, Mobile, Address, or QR ID..."
                         className="w-full h-10 pl-10 pr-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm text-slate-900 dark:text-white"
                       />
                     </div>
@@ -1610,7 +1772,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
 
                   <div className="grid lg:grid-cols-12 gap-5">
                     {/* Customer List */}
-                    <div className="lg:col-span-5 space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+                    <div className="lg:col-span-5 space-y-2.5 max-h-[460px] overflow-y-auto pr-1">
                       {customers.map((c) => {
                         const isSel = selectedCard?.id === c.id;
                         const blocked = c.isActive === false;
@@ -1622,6 +1784,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                               setSelectedCard(c);
                               setManualTierPct(String(c.tierPercent || 5));
                               setOfflinePct(String(c.tierPercent || 5));
+                              setResetPasswordInput('');
                               setCardMsg('');
                               setOfflineResult('');
                             }}
@@ -1647,7 +1810,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                             </div>
                             <div className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
                               {c.qrId} · +91 {c.mobile}
+                              {c.username ? ` · @${c.username}` : ''}
                             </div>
+                            {c.address && (
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                                {c.address}
+                              </div>
+                            )}
                             <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mt-1 tabular-nums">
                               Wallet: ₹{(c.walletBalance ?? 0).toLocaleString('en-IN')} ·{' '}
                               {c.points} pts
@@ -1667,48 +1836,71 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       {selectedCard ? (
                         <div className="p-5 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">
                           <div className="flex flex-wrap items-start justify-between gap-3">
-                            <div>
+                            <div className="min-w-0 flex-1 space-y-1">
                               <div className="text-xs font-mono font-bold text-blue-700 dark:text-blue-400">
                                 {selectedCard.qrId} · +91 {selectedCard.mobile}
+                                {selectedCard.username
+                                  ? ` · @${selectedCard.username}`
+                                  : ''}
                               </div>
                               <h4 className="font-display text-lg font-extrabold text-slate-900 dark:text-white">
                                 {selectedCard.name}
                               </h4>
-                              <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
-                                {selectedCard.visitsCount} Visits · Total Savings
-                                ₹{selectedCard.totalSavings.toLocaleString('en-IN')}
+                              <div className="text-xs text-slate-600 dark:text-slate-300 flex items-start gap-1">
+                                <MapPin className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                                <span>
+                                  {selectedCard.address ||
+                                    'Address not provided (legacy/offline card)'}
+                                </span>
+                              </div>
+                              <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                                {selectedCard.visitsCount} Visits · Total Savings ₹
+                                {selectedCard.totalSavings.toLocaleString('en-IN')}
                               </div>
                             </div>
 
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void handleUpdateCustomerCard(
-                                  selectedCard.id,
-                                  { isActive: selectedCard.isActive === false },
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleUpdateCustomerCard(
+                                    selectedCard.id,
+                                    { isActive: selectedCard.isActive === false },
+                                    selectedCard.isActive === false
+                                      ? `${selectedCard.qrId} Activated!`
+                                      : `${selectedCard.qrId} Blocked!`,
+                                  )
+                                }
+                                className={`h-9 px-3.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 ${
                                   selectedCard.isActive === false
-                                    ? `${selectedCard.qrId} Activated!`
-                                    : `${selectedCard.qrId} Blocked!`,
-                                )
-                              }
-                              className={`h-9 px-3.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 ${
-                                selectedCard.isActive === false
-                                  ? 'bg-emerald-600 text-white'
-                                  : 'bg-rose-600 text-white'
-                              }`}
-                            >
-                              {selectedCard.isActive === false ? (
-                                <>
-                                  <CheckCircle2 className="w-3.5 h-3.5" />
-                                  <span>Activate Card</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Ban className="w-3.5 h-3.5" />
-                                  <span>Block Card</span>
-                                </>
-                              )}
-                            </button>
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-amber-500 text-slate-950'
+                                }`}
+                              >
+                                {selectedCard.isActive === false ? (
+                                  <>
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>Activate</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Ban className="w-3.5 h-3.5" />
+                                    <span>Block</span>
+                                  </>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleRequestDeleteCustomer(selectedCard)
+                                }
+                                className="h-9 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Delete User</span>
+                              </button>
+                            </div>
                           </div>
 
                           {/* Wallet & Points Controls */}
@@ -1862,6 +2054,61 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                               </button>
                             </div>
                           </div>
+
+                          {/* Reset Customer Password */}
+                          <form
+                            onSubmit={handleResetCustomerPassword}
+                            className="p-4 rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5"
+                          >
+                            <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                              <KeyRound className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+                              <span>
+                                Reset Customer Login Password (min 4 chars)
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <div className="relative flex-1">
+                                <input
+                                  type={showResetPassword ? 'text' : 'password'}
+                                  minLength={4}
+                                  required
+                                  value={resetPasswordInput}
+                                  onChange={(e) =>
+                                    setResetPasswordInput(e.target.value)
+                                  }
+                                  placeholder="Enter new simple password..."
+                                  className="w-full h-9 pl-3 pr-9 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setShowResetPassword((prev) => !prev)
+                                  }
+                                  aria-label={
+                                    showResetPassword
+                                      ? 'Hide password'
+                                      : 'Show password'
+                                  }
+                                  className="absolute right-1 top-1/2 -translate-y-1/2 w-7 h-7 rounded flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                                >
+                                  {showResetPassword ? (
+                                    <EyeOff className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Eye className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                              <button
+                                type="submit"
+                                disabled={resettingPassword}
+                                className="h-9 px-3.5 rounded-lg bg-slate-900 dark:bg-blue-700 hover:bg-slate-800 dark:hover:bg-blue-600 text-white text-xs font-bold whitespace-nowrap"
+                              >
+                                {resettingPassword
+                                  ? 'Updating...'
+                                  : 'Reset Password'}
+                              </button>
+                            </div>
+                          </form>
 
                           {/* Counter QR Billing */}
                           <form
@@ -2253,20 +2500,30 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                   >
                     {/* Top Marquee Offer Controller */}
                     <div className="space-y-3">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <label className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
                           <Megaphone className="w-4 h-4 text-rose-600" />
                           <span>Top Marquee Offer Controller</span>
                         </label>
-                        <label className="inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={tickerEnabled}
-                            onChange={(e) => setTickerEnabled(e.target.checked)}
-                            className="rounded text-rose-600"
-                          />
-                          <span>Ticker ON</span>
-                        </label>
+                        <div className="flex items-center gap-2.5">
+                          <label className="inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={tickerEnabled}
+                              onChange={(e) => setTickerEnabled(e.target.checked)}
+                              className="rounded text-rose-600"
+                            />
+                            <span>Ticker ON</span>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={handleRequestDeleteOfferBanner}
+                            className="h-8 px-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 text-[11px] font-semibold inline-flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Delete Offer Banner</span>
+                          </button>
+                        </div>
                       </div>
                       <textarea
                         rows={2}
@@ -2332,10 +2589,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           {heroBannerPreview && (
                             <button
                               type="button"
-                              onClick={() => setHeroBannerPreview('')}
-                              className="h-9 px-3 rounded-xl bg-slate-200 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300"
+                              onClick={handleRequestDeleteHeroBanner}
+                              className="h-9 px-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-600 dark:text-rose-400 inline-flex items-center gap-1.5"
                             >
-                              Reset Default Banner
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Delete Hero Banner</span>
                             </button>
                           )}
                         </div>
@@ -2515,7 +2773,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                         </h3>
                         <p className="text-xs text-slate-500 dark:text-slate-400">
                           Add or remove sub-categories across Mobiles,
-                          Accessories, Fashion &amp; Electronics &amp; Solar
+                          Accessories, Fashion, Electronics &amp; Solar &amp; Kids
+                          &amp; Toys
                         </p>
                       </div>
                       <div className="grid sm:grid-cols-3 gap-3">
@@ -2669,7 +2928,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
 
                             <button
                               type="button"
-                              onClick={() => void handleDeleteProduct(prod.id)}
+                              onClick={() => handleRequestDeleteProduct(prod)}
                               aria-label={`Delete ${prod.title}`}
                               className="p-2 text-slate-400 hover:text-rose-600"
                             >
@@ -2937,7 +3196,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                   </div>
 
                   {productMsg && (
-                    <p className="text-xs font-semibold text-blue-700 dark:text-blue-400">
+                    <p
+                      className={`text-xs font-semibold ${
+                        /busy|failed|error|could not/i.test(productMsg)
+                          ? 'text-amber-700 dark:text-amber-400'
+                          : 'text-blue-700 dark:text-blue-400'
+                      }`}
+                    >
                       {productMsg}
                     </p>
                   )}
@@ -2958,16 +3223,31 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       </span>
                     </button>
                     {editingProductId && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          resetProductForm();
-                          setProductMsg('');
-                        }}
-                        className="min-h-[44px] px-4 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold"
-                      >
-                        Cancel Edit
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = products.find(
+                              (p) => p.id === editingProductId,
+                            );
+                            if (target) handleRequestDeleteProduct(target);
+                          }}
+                          className="min-h-[44px] px-4 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 text-xs font-bold inline-flex items-center gap-1.5"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Delete Product</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resetProductForm();
+                            setProductMsg('');
+                          }}
+                          className="min-h-[44px] px-4 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold"
+                        >
+                          Cancel Edit
+                        </button>
+                      </>
                     )}
                   </div>
                 </form>
@@ -3035,6 +3315,62 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           void onRefreshData();
         }}
       />
+
+      {confirmDialog && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="Confirm Deletion"
+        >
+          <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h4 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Are you sure you want to delete this?
+                </h4>
+                <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  {confirmDialog.title}
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {confirmDialog.detail}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={() => setConfirmDialog(null)}
+                className="h-10 px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={async () => {
+                  setConfirmBusy(true);
+                  try {
+                    await confirmDialog.onConfirm();
+                    setConfirmDialog(null);
+                  } finally {
+                    setConfirmBusy(false);
+                  }
+                }}
+                className="h-10 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{confirmBusy ? 'Deleting...' : 'Yes, Delete'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
