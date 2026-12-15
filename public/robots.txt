@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://ravi-mobile-electronic.pages.dev/sitemap.xml
