@@ -7,6 +7,7 @@ import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
   deleteCustomerFromSupabase,
+  deleteOrderFromSupabase,
   deletePincodeFromSupabase,
   deleteProductFromSupabase,
   getCustomerPasswordHash,
@@ -14,6 +15,7 @@ import {
   initSupabaseStore,
   insertOrderToSupabase,
   insertPincodeToSupabase,
+  insertProductReviewToSupabase,
   insertProductToSupabase,
   loadStore,
   refreshFromSupabase,
@@ -26,9 +28,14 @@ import {
 } from './src/lib/store-db.ts';
 import {
   DEFAULT_CATEGORY_TAXONOMY,
+  DEFAULT_ESTIMATED_DELIVERY_TIME,
   DEFAULT_REPAIR_BANNER_SETTINGS,
   ORDER_STATUS_STEPS,
+  computeProductRatingSummary,
+  findServiceablePincode,
+  formatDeliveryAvailableMessage,
   getLoyaltyTierInfo,
+  normalizePincode,
   type Customer,
   type LoyaltyTierConfig,
   type MainCategory,
@@ -38,6 +45,8 @@ import {
   type OrderStatus,
   type PaymentMethod,
   type Product,
+  type ProductRatingSummary,
+  type ProductReview,
   type RepairPartConfig,
   type RepairPartKey,
   type ServicePincode,
@@ -66,7 +75,10 @@ function evaluateOrderFraud(
     (o) => o.id !== order.id && o.mobile === order.mobile,
   );
   const recentOpenCodCount = sameMobileOrders.filter(
-    (o) => o.paymentMethod === 'COD' && o.status !== 'Delivered',
+    (o) =>
+      o.paymentMethod === 'COD' &&
+      o.status !== 'Delivered' &&
+      o.status !== 'Cancelled',
   ).length;
   if (order.paymentMethod === 'COD' && recentOpenCodCount >= 2) {
     score += 35;
@@ -363,6 +375,71 @@ function saveUploadedDataUrl(dataUrl: string, prefix = 'prod'): string {
   return `/uploads/${filename}`;
 }
 
+function normalizeServerProductImages(
+  rawImages: unknown,
+  rawSingleImageUrl: unknown,
+): string[] {
+  const candidates: string[] = [];
+  if (Array.isArray(rawImages)) {
+    for (const entry of rawImages) {
+      if (typeof entry === 'string' && entry.trim()) {
+        candidates.push(entry.trim());
+      }
+    }
+  }
+  if (typeof rawSingleImageUrl === 'string' && rawSingleImageUrl.trim()) {
+    candidates.push(rawSingleImageUrl.trim());
+  }
+
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    let resolved = raw;
+    if (raw.startsWith('data:image/')) {
+      const match =
+        /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(
+          raw,
+        );
+      if (!match) {
+        throw new Error('Invalid image format. Please upload PNG, JPEG, or WebP.');
+      }
+      // Keep client-compressed data URLs portable across Express & Cloudflare,
+      // and persist oversized uploads onto /uploads disk.
+      resolved =
+        raw.length > 650_000 ? saveUploadedDataUrl(raw, 'prod') : raw;
+    }
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      deduped.push(resolved);
+    }
+    if (deduped.length >= 5) break;
+  }
+
+  return deduped.length > 0 ? deduped : ['svg:generic'];
+}
+
+function normalizeProductColorsInput(rawColors: unknown): string[] {
+  const list: string[] = [];
+  if (Array.isArray(rawColors)) {
+    for (const c of rawColors) {
+      if (typeof c === 'string') {
+        list.push(...c.split(','));
+      }
+    }
+  } else if (typeof rawColors === 'string') {
+    list.push(...rawColors.split(','));
+  }
+
+  const seen = new Map<string, string>();
+  for (const item of list) {
+    const clean = item.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) seen.set(key, clean);
+  }
+  return Array.from(seen.values());
+}
+
 async function startServer() {
   await initSupabaseStore();
   const app = express();
@@ -591,38 +668,158 @@ async function startServer() {
   app.get('/api/products', async (_req, res) => {
     try {
       const db = await refreshFromSupabase();
-      res.json({ products: db.products });
+      const reviewSummaries: Record<string, ProductRatingSummary> = {};
+      for (const p of db.products) {
+        const prodReviews = db.reviews.filter((r) => r.productId === p.id);
+        if (prodReviews.length > 0) {
+          reviewSummaries[p.id] = computeProductRatingSummary(prodReviews);
+        }
+      }
+      res.json({ products: db.products, reviewSummaries });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/products/:id/reviews', async (req, res) => {
+    try {
+      const productId = decodeURIComponent(req.params.id || '').trim();
+      const db = await refreshFromSupabase();
+      const productReviews = db.reviews
+        .filter((r) => r.productId === productId)
+        .sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+        );
+      res.json({
+        reviews: productReviews,
+        summary: computeProductRatingSummary(productReviews),
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/products/:id/reviews', async (req, res) => {
+    try {
+      const productId = decodeURIComponent(req.params.id || '').trim();
+      const db = await refreshFromSupabase();
+      const product = db.products.find((p) => p.id === productId);
+      if (!product) {
+        res.status(404).json({ error: 'Product not found.' });
+        return;
+      }
+
+      const rating = Math.round(Number(req.body?.rating) || 0);
+      if (rating < 1 || rating > 5) {
+        res.status(400).json({ error: 'Please select a star rating from 1 to 5.' });
+        return;
+      }
+
+      const comment = String(req.body?.comment || '').trim().slice(0, 1000);
+      if (comment.length < 2) {
+        res.status(400).json({ error: 'Please write a short review comment.' });
+        return;
+      }
+
+      const customerId = String(req.body?.customerId || '').trim() || undefined;
+      const customerMobile =
+        String(req.body?.customerMobile || '').replace(/\D/g, '') || undefined;
+      let customerName = String(req.body?.customerName || '').trim().slice(0, 80);
+      if (!customerName && customerId) {
+        customerName =
+          db.customers.find((c) => c.id === customerId)?.name || '';
+      }
+      if (!customerName) {
+        res.status(400).json({ error: 'Please enter your name for the review.' });
+        return;
+      }
+
+      const rawPhotos = Array.isArray(req.body?.photos)
+        ? (req.body.photos as unknown[])
+        : [];
+      const photos: string[] = [];
+      for (const p of rawPhotos.slice(0, 3)) {
+        if (typeof p === 'string' && p.startsWith('data:image/') && p.length <= 650_000) {
+          photos.push(p);
+        }
+      }
+
+      const verifiedBuyer = db.orders.some(
+        (o) =>
+          o.status !== 'Cancelled' &&
+          ((customerId && o.customerId === customerId) ||
+            (customerMobile && o.mobile === customerMobile)) &&
+          o.items.some((i) => i.productId === productId),
+      );
+
+      const savedReview = await insertProductReviewToSupabase(
+        {
+          productId,
+          customerId,
+          customerName,
+          customerMobile,
+          rating,
+          comment,
+          ...(photos.length > 0 ? { photos } : {}),
+          verifiedBuyer,
+        },
+        db,
+      );
+
+      const productReviews = db.reviews
+        .filter((r) => r.productId === productId)
+        .sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+        );
+      const summary = computeProductRatingSummary(productReviews);
+      broadcastEvent('review:created', { productId, review: savedReview, summary });
+
+      res.status(201).json({
+        review: savedReview,
+        reviews: productReviews,
+        summary,
+      });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
     }
   });
 
   app.get('/api/pincodes', async (_req, res) => {
     try {
       const db = await refreshFromSupabase();
-      res.json({ pincodes: db.pincodes });
+      res.json({
+        pincodes: db.pincodes,
+        deliveryPincodes: db.settings.deliveryPincodes ?? [],
+      });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
   });
 
   app.get('/api/pincodes/check', async (req, res) => {
-    const raw = String(req.query.pincode || '').trim();
+    const raw = normalizePincode(req.query.pincode);
     const db = await refreshFromSupabase();
-    const matched = db.pincodes.find(
-      (p) => p.pincode === raw && p.isActive,
+    const matched = findServiceablePincode(
+      raw,
+      db.pincodes,
+      db.settings.deliveryPincodes,
     );
     if (!matched) {
       res.json({
         available: false,
+        serviceable: false,
         message:
-          'Abhi delivery sirf local area (Pondi Kala / Beohari) me uplabdh hai.',
+          'Abhi delivery sirf local area (Jaisinghnagar / Beohari / Bansagar - 484774, 484665, 484771) me uplabdh hai.',
       });
       return;
     }
     res.json({
       available: true,
+      serviceable: true,
       pincode: matched,
+      message: formatDeliveryAvailableMessage(matched),
     });
   });
 
@@ -1207,7 +1404,7 @@ Guidelines:
       const customerName = String(req.body?.customerName || '').trim();
       const mobile = String(req.body?.mobile || '').replace(/\D/g, '');
       const address = String(req.body?.address || '').trim();
-      const pincode = String(req.body?.pincode || '').trim();
+      const pincode = normalizePincode(req.body?.pincode);
       const qrCodeUsed = String(req.body?.qrCodeUsed || '').trim().toUpperCase();
       const redeemPoints = Boolean(req.body?.redeemPoints);
       const redeemWallet = Boolean(req.body?.redeemWallet);
@@ -1228,13 +1425,15 @@ Guidelines:
       }
 
       const db = await refreshFromSupabase();
-      const servicePin = db.pincodes.find(
-        (p) => p.pincode === pincode && p.isActive,
+      const servicePin = findServiceablePincode(
+        pincode,
+        db.pincodes,
+        db.settings.deliveryPincodes,
       );
       if (!servicePin) {
         res.status(400).json({
           error:
-            'Abhi delivery sirf local area (Pondi Kala / Beohari) me uplabdh hai.',
+            'Abhi delivery sirf local area (Jaisinghnagar / Beohari / Bansagar - 484774, 484665, 484771) me uplabdh hai.',
         });
         return;
       }
@@ -1274,6 +1473,11 @@ Guidelines:
           );
           qrDiscountAmount += Math.round((lineTotal * effectivePct) / 100);
         }
+        const selectedColor =
+          typeof rawItem.selectedColor === 'string' &&
+          rawItem.selectedColor.trim()
+            ? rawItem.selectedColor.trim().slice(0, 40)
+            : undefined;
         orderItems.push({
           productId: product.id,
           title: product.title,
@@ -1281,6 +1485,7 @@ Guidelines:
           quantity: qty,
           qrDiscountPercent: product.qrDiscountPercent,
           imageUrl: product.imageUrl,
+          ...(selectedColor ? { selectedColor } : {}),
         });
       }
 
@@ -1972,12 +2177,11 @@ ${taxonomyList}
         return;
       }
 
-      let imageUrl = String(req.body?.imageUrl || '').trim();
-      if (imageUrl.startsWith('data:image/')) {
-        imageUrl = saveUploadedDataUrl(imageUrl, 'prod');
-      } else if (!imageUrl) {
-        imageUrl = 'svg:generic';
-      }
+      const images = normalizeServerProductImages(
+        req.body?.images,
+        req.body?.imageUrl,
+      );
+      const colors = normalizeProductColorsInput(req.body?.colors);
 
       const db = await refreshFromSupabase();
       const draftProduct: Product = {
@@ -1993,7 +2197,9 @@ ${taxonomyList}
         price,
         discountPercent,
         qrDiscountPercent,
-        imageUrl,
+        imageUrl: images[0] || 'svg:generic',
+        images,
+        ...(colors.length > 0 ? { colors } : {}),
         inStock: req.body?.inStock !== false,
         isFeatured,
         featuredPriority,
@@ -2055,11 +2261,24 @@ ${taxonomyList}
           Math.max(5, Math.round(req.body.qrDiscountPercent)),
         );
       }
-      if (typeof req.body?.imageUrl === 'string' && req.body.imageUrl.trim()) {
-        const rawImg = req.body.imageUrl.trim();
-        product.imageUrl = rawImg.startsWith('data:image/')
-          ? saveUploadedDataUrl(rawImg, 'prod')
-          : rawImg;
+      if (Array.isArray(req.body?.images)) {
+        const nextImages = normalizeServerProductImages(
+          req.body.images,
+          req.body?.imageUrl,
+        );
+        product.images = nextImages;
+        product.imageUrl = nextImages[0] || 'svg:generic';
+      } else if (typeof req.body?.imageUrl === 'string' && req.body.imageUrl.trim()) {
+        const nextImages = normalizeServerProductImages(
+          [req.body.imageUrl],
+          req.body.imageUrl,
+        );
+        product.images = nextImages;
+        product.imageUrl = nextImages[0] || 'svg:generic';
+      }
+      if (req.body?.colors !== undefined) {
+        const nextColors = normalizeProductColorsInput(req.body.colors);
+        product.colors = nextColors.length > 0 ? nextColors : undefined;
       }
       if (typeof req.body?.inStock === 'boolean') {
         product.inStock = req.body.inStock;
@@ -2127,7 +2346,9 @@ ${taxonomyList}
 
     const cutoffMs = now - daysBack * 24 * 60 * 60 * 1000;
     const recentOrders = db.orders.filter(
-      (o) => new Date(o.createdAt).getTime() >= cutoffMs,
+      (o) =>
+        o.status !== 'Cancelled' &&
+        new Date(o.createdAt).getTime() >= cutoffMs,
     );
     const recentOffline = db.offlineSales.filter(
       (s) => new Date(s.createdAt).getTime() >= cutoffMs,
@@ -2389,25 +2610,31 @@ ${taxonomyList}
   // --- Admin Pincode Manager ---
   app.post('/api/admin/pincodes', requireAdminAuth, async (req, res) => {
     try {
-      const pincode = String(req.body?.pincode || '').trim();
-      const villageName = String(req.body?.villageName || '').trim();
+      const pincode = normalizePincode(req.body?.pincode);
+      const villageName =
+        String(req.body?.villageName || '').trim() || 'Local Service Area';
       const district: 'Shahdol' | 'Umaria' =
         req.body?.district === 'Umaria' ? 'Umaria' : 'Shahdol';
       const deliveryCharge = Math.max(
         0,
         Math.round(Number(req.body?.deliveryCharge) || 0),
       );
+      const estimatedDeliveryTime =
+        String(req.body?.estimatedDeliveryTime || '').trim() ||
+        DEFAULT_ESTIMATED_DELIVERY_TIME;
       const isActive = req.body?.isActive !== false;
 
-      if (!/^\d{6}$/.test(pincode) || !villageName) {
+      if (!/^\d{6}$/.test(pincode)) {
         res
           .status(400)
-          .json({ error: 'Valid 6-digit Pincode and Village/Area Name required.' });
+          .json({ error: 'Valid 6-digit Pincode is required.' });
         return;
       }
 
       const db = await refreshFromSupabase();
-      const existing = db.pincodes.find((p) => p.pincode === pincode);
+      const existing = db.pincodes.find(
+        (p) => normalizePincode(p.pincode) === pincode,
+      );
       if (existing) {
         res.status(409).json({ error: `Pincode ${pincode} is already added.` });
         return;
@@ -2419,6 +2646,7 @@ ${taxonomyList}
           villageName,
           district,
           deliveryCharge,
+          estimatedDeliveryTime,
           isActive,
           createdAt: new Date().toISOString(),
         },
@@ -2439,14 +2667,40 @@ ${taxonomyList}
         res.status(404).json({ error: 'Pincode not found.' });
         return;
       }
+      if (req.body?.pincode !== undefined) {
+        const nextPin = normalizePincode(req.body.pincode);
+        if (!/^\d{6}$/.test(nextPin)) {
+          res.status(400).json({ error: 'Valid 6-digit Pincode is required.' });
+          return;
+        }
+        const conflict = db.pincodes.find(
+          (p) => p.id !== target.id && normalizePincode(p.pincode) === nextPin,
+        );
+        if (conflict) {
+          res.status(409).json({ error: `Pincode ${nextPin} already exists.` });
+          return;
+        }
+        target.pincode = nextPin;
+      }
       if (typeof req.body?.isActive === 'boolean') {
         target.isActive = req.body.isActive;
       }
-      if (typeof req.body?.deliveryCharge === 'number') {
-        target.deliveryCharge = Math.max(0, Math.round(req.body.deliveryCharge));
+      if (req.body?.deliveryCharge !== undefined) {
+        target.deliveryCharge = Math.max(
+          0,
+          Math.round(Number(req.body.deliveryCharge) || 0),
+        );
       }
-      if (typeof req.body?.villageName === 'string' && req.body.villageName.trim()) {
-        target.villageName = req.body.villageName.trim();
+      if (typeof req.body?.villageName === 'string') {
+        target.villageName = req.body.villageName.trim() || 'Local Service Area';
+      }
+      if (req.body?.district === 'Umaria' || req.body?.district === 'Shahdol') {
+        target.district = req.body.district;
+      }
+      if (typeof req.body?.estimatedDeliveryTime === 'string') {
+        target.estimatedDeliveryTime =
+          req.body.estimatedDeliveryTime.trim() ||
+          DEFAULT_ESTIMATED_DELIVERY_TIME;
       }
       const updated = await updatePincodeInSupabase(target, db);
       broadcastEvent('pincodes:updated', db.pincodes);
@@ -2570,7 +2824,7 @@ Return JSON:
   app.patch('/api/admin/orders/:id/status', requireAdminAuth, async (req, res) => {
     try {
       const status = String(req.body?.status || '') as OrderStatus;
-      if (!ORDER_STATUS_STEPS.includes(status)) {
+      if (status !== 'Cancelled' && !ORDER_STATUS_STEPS.includes(status)) {
         res.status(400).json({ error: 'Invalid order status.' });
         return;
       }
@@ -2580,12 +2834,41 @@ Return JSON:
         res.status(404).json({ error: 'Order not found.' });
         return;
       }
+      const prevStatus = order.status;
       order.status = status;
       order.updatedAt = new Date().toISOString();
+
+      if (status === 'Cancelled' && prevStatus !== 'Cancelled') {
+        for (const item of order.items) {
+          const prod = db.products.find((p) => p.id === item.productId);
+          if (prod && !prod.inStock) {
+            prod.inStock = true;
+            const savedProd = await updateProductInSupabase(prod, db);
+            broadcastEvent('product:updated', savedProd);
+          }
+        }
+      }
+
       const updated = await updateOrderInSupabase(order, db);
 
       broadcastEvent('order:updated', updated);
       res.json({ order: updated });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/admin/orders/:id', requireAdminAuth, async (req, res) => {
+    try {
+      const db = await refreshFromSupabase();
+      const order = db.orders.find((o) => o.id === req.params.id);
+      if (!order) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+      await deleteOrderFromSupabase(order.id, db);
+      broadcastEvent('order:deleted', { id: order.id });
+      res.json({ ok: true, id: order.id });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }

@@ -18,23 +18,30 @@ import type {
   Customer,
   MainCategory,
   Product,
+  ProductRatingSummary,
   RepairBannerSettings,
+  ServicePincode,
+  ServicePincodeRule,
 } from '../types.ts';
 import type { CategoryFilter } from './CategoryView.tsx';
 import { CscServicesSection } from './CscServicesSection.tsx';
+import { DeliveryPincodeChecker } from './DeliveryPincodeChecker.tsx';
 import { ProductCard } from './ProductCard.tsx';
 import { RepairBannerSection } from './RepairBannerSection.tsx';
 
 interface HomeViewProps {
   products: Product[];
+  pincodes: ServicePincode[];
+  deliveryPincodes?: Array<string | ServicePincodeRule>;
   customer: Customer | null;
   language?: AppLanguage;
   heroBannerUrl?: string;
   repairBanner?: RepairBannerSettings;
   wishlistIds: string[];
   cartQuantities: Record<string, number>;
+  reviewSummaries?: Record<string, ProductRatingSummary>;
   onToggleWishlist: (productId: string) => void;
-  onAddToCart: (product: Product) => void;
+  onAddToCart: (product: Product, selectedColor?: string) => void;
   onSelectProduct: (product: Product) => void;
   onBrowseCategory: (category: CategoryFilter) => void;
   onOpenCard: () => void;
@@ -77,12 +84,15 @@ const CATEGORY_QUICK_LINKS: {
 
 export const HomeView: React.FC<HomeViewProps> = ({
   products,
+  pincodes,
+  deliveryPincodes,
   customer,
   language = 'en',
   heroBannerUrl,
   repairBanner,
   wishlistIds,
   cartQuantities,
+  reviewSummaries,
   onToggleWishlist,
   onAddToCart,
   onSelectProduct,
@@ -262,6 +272,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               product={product}
               isWishlisted={wishlistIds.includes(product.id)}
               inCartQty={cartQuantities[product.id] || 0}
+              ratingSummary={reviewSummaries?.[product.id]}
               onToggleWishlist={onToggleWishlist}
               onAddToCart={onAddToCart}
               onSelect={onSelectProduct}
@@ -280,6 +291,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
       {/* Online & CSC Services (ऑनलाइन व सरकारी सेवाएं) */}
       <CscServicesSection />
+
+      {/* Home Delivery PIN Code Availability Checker */}
+      <section aria-label="Delivery PIN Code Availability Checker">
+        <DeliveryPincodeChecker
+          pincodes={pincodes}
+          settingsDeliveryPincodes={deliveryPincodes}
+        />
+      </section>
 
       {/* Store Info & Grievance Footer */}
       <footer className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6">

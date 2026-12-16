@@ -9,12 +9,18 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type {
-  Customer,
-  Order,
-  PaymentMethod,
-  Product,
-  ServicePincode,
+import {
+  DEFAULT_ESTIMATED_DELIVERY_TIME,
+  findServiceablePincode,
+  formatDeliveryAvailableMessage,
+  getProductImages,
+  normalizePincode,
+  type Customer,
+  type Order,
+  type PaymentMethod,
+  type Product,
+  type ServicePincode,
+  type ServicePincodeRule,
 } from '../types.ts';
 import { ProductVisual } from './ProductVisual.tsx';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
@@ -22,22 +28,31 @@ import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 export interface CartItem {
   product: Product;
   quantity: number;
+  selectedColor?: string;
 }
 
 interface CartCheckoutDrawerProps {
   open: boolean;
   items: CartItem[];
+  pincodes: ServicePincode[];
+  deliveryPincodes?: Array<string | ServicePincodeRule>;
   customer: Customer | null;
   appliedQrCode: string;
   onClose: () => void;
-  onUpdateQty: (productId: string, delta: number) => void;
-  onRemoveItem: (productId: string) => void;
+  onUpdateQty: (
+    productId: string,
+    delta: number,
+    selectedColor?: string,
+  ) => void;
+  onRemoveItem: (productId: string, selectedColor?: string) => void;
   onOrderPlaced: (order: Order, updatedCustomer?: Customer) => void;
 }
 
 export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
   open,
   items,
+  pincodes,
+  deliveryPincodes,
   customer,
   appliedQrCode,
   onClose,
@@ -48,7 +63,14 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
   const [customerName, setCustomerName] = useState(customer?.name || '');
   const [mobile, setMobile] = useState(customer?.mobile || '');
   const [address, setAddress] = useState('');
-  const [pincode, setPincode] = useState('484774');
+  const [pincode, setPincode] = useState(() => {
+    try {
+      const saved = normalizePincode(localStorage.getItem('rme_checked_pincode'));
+      return /^\d{6}$/.test(saved) ? saved : '484774';
+    } catch {
+      return '484774';
+    }
+  });
   const [pincodeStatus, setPincodeStatus] = useState<{
     checked: boolean;
     available: boolean;
@@ -87,31 +109,78 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    if (/^\d{6}$/.test(pincode.trim())) {
-      void checkPincode(pincode.trim());
+    const cleanPin = normalizePincode(pincode);
+    if (/^\d{6}$/.test(cleanPin)) {
+      void checkPincode(cleanPin);
     } else {
       setPincodeStatus({ checked: false, available: false });
     }
-  }, [pincode, open]);
+  }, [pincode, open, pincodes, deliveryPincodes]);
 
-  const checkPincode = async (pin: string) => {
+  const checkPincode = async (rawPin: string) => {
+    const cleanPin = normalizePincode(rawPin);
+    const localMatch = findServiceablePincode(
+      cleanPin,
+      pincodes,
+      deliveryPincodes,
+    );
+    if (localMatch) {
+      setPincodeStatus({
+        checked: true,
+        available: true,
+        message: formatDeliveryAvailableMessage(localMatch),
+        servicePin: localMatch,
+      });
+    }
+
     try {
       const res = await fetch(
-        `/api/pincodes/check?pincode=${encodeURIComponent(pin)}`,
+        `/api/pincodes/check?pincode=${encodeURIComponent(cleanPin)}`,
       );
+      if (!res.ok) {
+        if (!localMatch) {
+          setPincodeStatus({
+            checked: true,
+            available: false,
+            message: 'Could not verify pincode right now.',
+          });
+        }
+        return;
+      }
       const data = await res.json();
-      setPincodeStatus({
-        checked: true,
-        available: Boolean(data.available),
-        message: data.message,
-        servicePin: data.pincode,
-      });
+      const isAvailable = Boolean(data.available ?? data.serviceable);
+      if (isAvailable && data.pincode) {
+        const normalizedPinObj: ServicePincode = {
+          ...data.pincode,
+          pincode: normalizePincode(data.pincode.pincode || cleanPin),
+        };
+        setPincodeStatus({
+          checked: true,
+          available: true,
+          message:
+            typeof data.message === 'string' && data.message.trim()
+              ? data.message
+              : formatDeliveryAvailableMessage(normalizedPinObj),
+          servicePin: normalizedPinObj,
+        });
+      } else {
+        setPincodeStatus({
+          checked: true,
+          available: false,
+          message:
+            data.message ||
+            'Abhi delivery sirf local area (Jaisinghnagar / Beohari / Bansagar - 484774, 484665, 484771) me uplabdh hai.',
+          servicePin: undefined,
+        });
+      }
     } catch {
-      setPincodeStatus({
-        checked: true,
-        available: false,
-        message: 'Could not verify pincode right now.',
-      });
+      if (!localMatch) {
+        setPincodeStatus({
+          checked: true,
+          available: false,
+          message: 'Could not verify pincode right now.',
+        });
+      }
     }
   };
 
@@ -213,7 +282,7 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
           customerName,
           mobile,
           address,
-          pincode,
+          pincode: normalizePincode(pincode),
           qrCodeUsed: verifiedQrCustomer?.qrId || '',
           redeemPoints,
           redeemWallet,
@@ -221,6 +290,7 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
           items: items.map((i) => ({
             productId: i.product.id,
             quantity: i.quantity,
+            ...(i.selectedColor ? { selectedColor: i.selectedColor } : {}),
           })),
         }),
       });
@@ -276,20 +346,26 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
           ) : (
             <form id="checkout-form" onSubmit={handleCheckout} className="space-y-6">
               <div className="space-y-3">
-                {items.map(({ product, quantity }) => (
+                {items.map(({ product, quantity, selectedColor }) => (
                   <div
-                    key={product.id}
+                    key={`${product.id}-${selectedColor || 'default'}`}
                     className="flex items-center gap-3 p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
                   >
                     <ProductVisual
-                      imageUrl={product.imageUrl}
+                      imageUrl={getProductImages(product)[0]}
                       title={product.title}
-                      className="w-16 h-16 rounded-xl shrink-0"
+                      fit="contain"
+                      className="w-16 h-16 rounded-xl shrink-0 border border-slate-200 dark:border-slate-800"
                     />
                     <div className="flex-1 min-w-0">
                       <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white line-clamp-1">
                         {product.title}
                       </div>
+                      {selectedColor && (
+                        <div className="mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-semibold text-slate-700 dark:text-slate-300">
+                          Color: {selectedColor}
+                        </div>
+                      )}
                       <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
                         ₹{product.price.toLocaleString('en-IN')} ·{' '}
                         <span className="text-amber-600 dark:text-amber-400">
@@ -299,7 +375,9 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
                       <div className="flex items-center gap-2 mt-2">
                         <button
                           type="button"
-                          onClick={() => onUpdateQty(product.id, -1)}
+                          onClick={() =>
+                            onUpdateQty(product.id, -1, selectedColor)
+                          }
                           aria-label="Decrease quantity"
                           className="w-7 h-7 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center"
                         >
@@ -310,7 +388,9 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
                         </span>
                         <button
                           type="button"
-                          onClick={() => onUpdateQty(product.id, 1)}
+                          onClick={() =>
+                            onUpdateQty(product.id, 1, selectedColor)
+                          }
                           aria-label="Increase quantity"
                           className="w-7 h-7 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center"
                         >
@@ -320,7 +400,7 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => onRemoveItem(product.id)}
+                      onClick={() => onRemoveItem(product.id, selectedColor)}
                       aria-label="Remove item"
                       className="p-2 text-slate-400 hover:text-rose-600"
                     >
@@ -438,33 +518,47 @@ export const CartCheckoutDrawer: React.FC<CartCheckoutDrawerProps> = ({
                   />
                   {pincodeStatus.checked && (
                     <div
-                      className={`mt-1.5 flex items-start gap-1.5 text-xs font-medium ${
+                      className={`mt-1.5 rounded-xl px-3 py-2.5 text-xs ${
                         pincodeStatus.available
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-rose-600 dark:text-rose-400'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                          : 'bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
                       }`}
                     >
-                      {pincodeStatus.available ? (
-                        <>
-                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                          <span>
-                            Delivery available in{' '}
-                            {pincodeStatus.servicePin?.villageName},{' '}
-                            {pincodeStatus.servicePin?.district} (
-                            {pincodeStatus.servicePin?.deliveryCharge === 0
-                              ? 'Free Delivery'
-                              : `₹${pincodeStatus.servicePin?.deliveryCharge} Delivery`}
-                            )
-                          </span>
-                        </>
+                      {pincodeStatus.available && pincodeStatus.servicePin ? (
+                        <div className="space-y-1">
+                          <div className="flex items-start gap-1.5 font-bold">
+                            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+                            <span>
+                              Delivery Available at PIN{' '}
+                              {normalizePincode(pincodeStatus.servicePin.pincode)}
+                              {pincodeStatus.servicePin.villageName &&
+                              pincodeStatus.servicePin.villageName !==
+                                'Local Service Area'
+                                ? ` (${pincodeStatus.servicePin.villageName})`
+                                : ''}
+                            </span>
+                          </div>
+                          <div className="pl-5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] font-semibold">
+                            <span className="text-emerald-700 dark:text-emerald-300">
+                              {pincodeStatus.servicePin.deliveryCharge === 0
+                                ? 'FREE Delivery'
+                                : `Delivery Charge: ₹${pincodeStatus.servicePin.deliveryCharge}`}
+                            </span>
+                            <span className="text-slate-700 dark:text-slate-300">
+                              Est. Time:{' '}
+                              {pincodeStatus.servicePin.estimatedDeliveryTime ||
+                                DEFAULT_ESTIMATED_DELIVERY_TIME}
+                            </span>
+                          </div>
+                        </div>
                       ) : (
-                        <>
-                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <div className="flex items-start gap-1.5 font-semibold">
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
                           <span>
                             {pincodeStatus.message ||
-                              'Abhi delivery sirf local area (Pondi Kala / Beohari) me uplabdh hai.'}
+                              'Abhi delivery sirf local area (Jaisinghnagar / Beohari / Bansagar - 484774, 484665, 484771) me uplabdh hai.'}
                           </span>
-                        </>
+                        </div>
                       )}
                     </div>
                   )}

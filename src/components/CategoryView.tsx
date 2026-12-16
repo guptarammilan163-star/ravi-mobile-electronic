@@ -15,7 +15,12 @@ import {
   X,
 } from 'lucide-react';
 import { getTranslations, type AppLanguage } from '../lib/i18n.ts';
-import type { CategoryTaxonomy, MainCategory, Product } from '../types.ts';
+import type {
+  CategoryTaxonomy,
+  MainCategory,
+  Product,
+  ProductRatingSummary,
+} from '../types.ts';
 import { CscServicesSection } from './CscServicesSection.tsx';
 import { ProductCard } from './ProductCard.tsx';
 
@@ -29,8 +34,9 @@ interface CategoryViewProps {
   onSelectCategory: (cat: CategoryFilter) => void;
   wishlistIds: string[];
   cartQuantities: Record<string, number>;
+  reviewSummaries?: Record<string, ProductRatingSummary>;
   onToggleWishlist: (productId: string) => void;
-  onAddToCart: (product: Product) => void;
+  onAddToCart: (product: Product, selectedColor?: string) => void;
   onSelectProduct: (product: Product) => void;
   onCheckEmi: (product: Product) => void;
 }
@@ -62,6 +68,7 @@ export const CategoryView: React.FC<CategoryViewProps> = ({
   onSelectCategory,
   wishlistIds,
   cartQuantities,
+  reviewSummaries,
   onToggleWishlist,
   onAddToCart,
   onSelectProduct,
@@ -458,6 +465,7 @@ export const CategoryView: React.FC<CategoryViewProps> = ({
                   product={product}
                   isWishlisted={wishlistIds.includes(product.id)}
                   inCartQty={cartQuantities[product.id] || 0}
+                  ratingSummary={reviewSummaries?.[product.id]}
                   onToggleWishlist={onToggleWishlist}
                   onAddToCart={onAddToCart}
                   onSelect={onSelectProduct}

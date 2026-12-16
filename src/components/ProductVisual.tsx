@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BatteryCharging,
   Cable,
@@ -16,6 +16,7 @@ interface ProductVisualProps {
   imageUrl: string;
   title: string;
   className?: string;
+  fit?: 'cover' | 'contain';
 }
 
 function SvgIllustration({ kind, title }: { kind: string; title: string }) {
@@ -196,8 +197,13 @@ export const ProductVisual: React.FC<ProductVisualProps> = ({
   imageUrl,
   title,
   className = '',
+  fit = 'cover',
 }) => {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [imageUrl]);
 
   if (!imageUrl || imageUrl.startsWith('svg:') || failed) {
     return (
@@ -209,14 +215,22 @@ export const ProductVisual: React.FC<ProductVisualProps> = ({
 
   return (
     <div
-      className={`overflow-hidden bg-slate-100 dark:bg-slate-800 ${className}`}
+      className={`overflow-hidden ${
+        fit === 'contain'
+          ? 'bg-white dark:bg-slate-950 flex items-center justify-center'
+          : 'bg-slate-100 dark:bg-slate-800'
+      } ${className}`}
     >
       <img
         src={imageUrl}
         alt={title}
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
-        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+        className={`w-full h-full transition-transform duration-300 ${
+          fit === 'contain'
+            ? 'object-contain p-1.5'
+            : 'object-cover group-hover:scale-[1.03]'
+        }`}
       />
     </div>
   );

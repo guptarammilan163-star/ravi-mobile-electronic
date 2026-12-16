@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2 } from 'lucide-react';
 import { AdminPanelModal } from './components/AdminPanelModal.tsx';
 import { BottomNav, type NavTab } from './components/BottomNav.tsx';
 import {
@@ -34,20 +35,17 @@ import { getBrowserSupabase } from './lib/supabase-client.ts';
 import { mapOrderRow } from './lib/supabase-mappers.ts';
 import {
   DEFAULT_CATEGORY_TAXONOMY,
+  DEFAULT_DELIVERY_PINCODES,
+  DEFAULT_SETTINGS,
+  mergeWithDefaultServicePincodes,
   type CategoryTaxonomy,
   type Customer,
   type Order,
   type Product,
+  type ProductRatingSummary,
   type ServicePincode,
   type StoreSettings,
 } from './types.ts';
-
-const DEFAULT_SETTINGS: StoreSettings = {
-  offerTickerText:
-    '🎉 Offer: QR Card se kharidari par payein 5% se 25% tak ki chhoot! | Pondi Kala & Beohari me Fast Delivery | 0% मोबाइल फाइनेंस सुविधा उपलब्ध है',
-  offerTickerEnabled: true,
-  logoUrl: '',
-};
 
 const ADMIN_LOCKOUT_STORAGE_KEY = 'rme_admin_lockout_until';
 
@@ -95,7 +93,12 @@ export default function App() {
     DEFAULT_CATEGORY_TAXONOMY,
   );
   const [products, setProducts] = useState<Product[]>([]);
-  const [pincodes, setPincodes] = useState<ServicePincode[]>([]);
+  const [reviewSummaries, setReviewSummaries] = useState<
+    Record<string, ProductRatingSummary>
+  >({});
+  const [pincodes, setPincodes] = useState<ServicePincode[]>(
+    DEFAULT_DELIVERY_PINCODES,
+  );
   const [customerOrders, setCustomerOrders] = useState<Order[]>([]);
   const [adminOrders, setAdminOrders] = useState<Order[]>([]);
 
@@ -128,6 +131,7 @@ export default function App() {
 
   const [appliedQrCode, setAppliedQrCode] = useState('');
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const [openReviewOnDetail, setOpenReviewOnDetail] = useState(false);
   const [financeModalOpen, setFinanceModalOpen] = useState(false);
   const [financeModalProduct, setFinanceModalProduct] =
     useState<Product | null>(null);
@@ -151,6 +155,46 @@ export default function App() {
   });
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [latestAlertOrder, setLatestAlertOrder] = useState<Order | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const pendingSharedProductIdRef = useRef<string | null>(
+    (() => {
+      try {
+        const id = new URLSearchParams(window.location.search)
+          .get('product')
+          ?.trim();
+        return id || null;
+      } catch {
+        return null;
+      }
+    })(),
+  );
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const handleToast = (evt: Event) => {
+      const customEvt = evt as CustomEvent<{ message?: string }>;
+      const msg = customEvt.detail?.message?.trim();
+      if (!msg) return;
+      setToastMessage(msg);
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => setToastMessage(null), 2400);
+    };
+    window.addEventListener('rme:toast', handleToast);
+    return () => {
+      window.removeEventListener('rme:toast', handleToast);
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
+
+  useEffect(() => {
+    const sharedId = pendingSharedProductIdRef.current;
+    if (!sharedId || products.length === 0) return;
+    const matched = products.find((p) => p.id === sharedId);
+    if (matched) {
+      setSelectedProduct(matched);
+      pendingSharedProductIdRef.current = null;
+    }
+  }, [products]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -226,10 +270,20 @@ export default function App() {
     if (prodRes.ok) {
       const prodData = await prodRes.json();
       setProducts(prodData.products || []);
+      if (prodData.reviewSummaries && typeof prodData.reviewSummaries === 'object') {
+        setReviewSummaries(
+          prodData.reviewSummaries as Record<string, ProductRatingSummary>,
+        );
+      }
     }
     if (pinRes.ok) {
       const pinData = await pinRes.json();
-      setPincodes(pinData.pincodes || []);
+      setPincodes(
+        mergeWithDefaultServicePincodes(
+          pinData.pincodes || [],
+          pinData.deliveryPincodes,
+        ),
+      );
     }
     if (adminToken) {
       const ordRes = await fetch('/api/admin/orders', {
@@ -343,6 +397,12 @@ export default function App() {
       );
     });
 
+    es.addEventListener('order:deleted', (evt) => {
+      const { id } = JSON.parse((evt as MessageEvent).data) as { id: string };
+      setAdminOrders((prev) => prev.filter((o) => o.id !== id));
+      setCustomerOrders((prev) => prev.filter((o) => o.id !== id));
+    });
+
     es.addEventListener('customer:updated', (evt) => {
       const updatedCust = JSON.parse((evt as MessageEvent).data) as Customer;
       setCustomer((prev) =>
@@ -354,7 +414,29 @@ export default function App() {
       const nextPincodes = JSON.parse(
         (evt as MessageEvent).data,
       ) as ServicePincode[];
-      setPincodes(nextPincodes);
+      setPincodes(
+        nextPincodes.map((p) => ({
+          ...p,
+          pincode: (p.pincode ?? '').toString().trim(),
+        })),
+      );
+    });
+
+    es.addEventListener('review:created', (evt) => {
+      try {
+        const payload = JSON.parse((evt as MessageEvent).data) as {
+          productId?: string;
+          summary?: ProductRatingSummary;
+        };
+        if (payload.productId && payload.summary) {
+          setReviewSummaries((prev) => ({
+            ...prev,
+            [payload.productId as string]: payload.summary as ProductRatingSummary,
+          }));
+        }
+      } catch {
+        // Ignore malformed event
+      }
     });
 
     return () => {
@@ -443,6 +525,21 @@ export default function App() {
           );
         },
       )
+      .on(
+        'postgres_changes',
+        { event: 'DELETE', schema: 'public', table: 'orders' },
+        (payload) => {
+          const deletedId = (payload.old as Record<string, unknown> | undefined)
+            ?.id;
+          if (!deletedId) {
+            void fetchCatalogAndData();
+            return;
+          }
+          const id = String(deletedId);
+          setAdminOrders((prev) => prev.filter((o) => o.id !== id));
+          setCustomerOrders((prev) => prev.filter((o) => o.id !== id));
+        },
+      )
       .subscribe();
 
     return () => {
@@ -453,7 +550,7 @@ export default function App() {
   const cartQuantities = useMemo(() => {
     const map: Record<string, number> = {};
     for (const item of cart) {
-      map[item.product.id] = item.quantity;
+      map[item.product.id] = (map[item.product.id] || 0) + item.quantity;
     }
     return map;
   }, [cart]);
@@ -476,25 +573,47 @@ export default function App() {
     );
   };
 
-  const handleAddToCart = (product: Product) => {
+  const handleAddToCart = (product: Product, selectedColor?: string) => {
+    const cleanColor = selectedColor?.trim() || undefined;
     setCart((prev) => {
-      const existing = prev.find((i) => i.product.id === product.id);
-      if (existing) {
-        return prev.map((i) =>
-          i.product.id === product.id
-            ? { ...i, quantity: Math.min(20, i.quantity + 1) }
-            : i,
+      const idx = prev.findIndex(
+        (i) =>
+          i.product.id === product.id &&
+          (i.selectedColor || '') === (cleanColor || ''),
+      );
+      if (idx !== -1) {
+        return prev.map((i, k) =>
+          k === idx ? { ...i, quantity: Math.min(20, i.quantity + 1) } : i,
         );
       }
-      return [...prev, { product, quantity: 1 }];
+      return [
+        ...prev,
+        {
+          product,
+          quantity: 1,
+          ...(cleanColor ? { selectedColor: cleanColor } : {}),
+        },
+      ];
     });
   };
 
-  const handleUpdateQty = (productId: string, delta: number) => {
+  const handleBuyNow = (product: Product, selectedColor?: string) => {
+    handleAddToCart(product, selectedColor);
+    setSelectedProduct(null);
+    setOpenReviewOnDetail(false);
+    setCartOpen(true);
+  };
+
+  const handleUpdateQty = (
+    productId: string,
+    delta: number,
+    selectedColor?: string,
+  ) => {
+    const cleanColor = selectedColor?.trim() || '';
     setCart((prev) =>
       prev
         .map((i) =>
-          i.product.id === productId
+          i.product.id === productId && (i.selectedColor || '') === cleanColor
             ? { ...i, quantity: i.quantity + delta }
             : i,
         )
@@ -502,8 +621,17 @@ export default function App() {
     );
   };
 
-  const handleRemoveCartItem = (productId: string) => {
-    setCart((prev) => prev.filter((i) => i.product.id !== productId));
+  const handleRemoveCartItem = (productId: string, selectedColor?: string) => {
+    const cleanColor = selectedColor?.trim() || '';
+    setCart((prev) =>
+      prev.filter(
+        (i) =>
+          !(
+            i.product.id === productId &&
+            (i.selectedColor || '') === cleanColor
+          ),
+      ),
+    );
   };
 
   const handleBrowseCategory = (cat: CategoryFilter) => {
@@ -529,7 +657,7 @@ export default function App() {
   };
 
   const activeOrderCount = customerOrders.filter(
-    (o) => o.status !== 'Delivered',
+    (o) => o.status !== 'Delivered' && o.status !== 'Cancelled',
   ).length;
 
   const handleSecretAdminTrigger = () => {
@@ -581,15 +709,21 @@ export default function App() {
         {activeTab === 'home' && (
           <HomeView
             products={products}
+            pincodes={pincodes}
+            deliveryPincodes={settings.deliveryPincodes}
             customer={customer}
             language={language}
             heroBannerUrl={settings.heroBannerUrl}
             repairBanner={settings.repairBanner}
             wishlistIds={wishlistIds}
             cartQuantities={cartQuantities}
+            reviewSummaries={reviewSummaries}
             onToggleWishlist={handleToggleWishlist}
             onAddToCart={handleAddToCart}
-            onSelectProduct={setSelectedProduct}
+            onSelectProduct={(prod) => {
+              setOpenReviewOnDetail(false);
+              setSelectedProduct(prod);
+            }}
             onBrowseCategory={handleBrowseCategory}
             onOpenCard={() => setActiveTab('my-card')}
             onOpenPolicies={() => setPoliciesOpen(true)}
@@ -606,9 +740,13 @@ export default function App() {
             onSelectCategory={setSelectedCategory}
             wishlistIds={wishlistIds}
             cartQuantities={cartQuantities}
+            reviewSummaries={reviewSummaries}
             onToggleWishlist={handleToggleWishlist}
             onAddToCart={handleAddToCart}
-            onSelectProduct={setSelectedProduct}
+            onSelectProduct={(prod) => {
+              setOpenReviewOnDetail(false);
+              setSelectedProduct(prod);
+            }}
             onCheckEmi={(prod) => handleOpenFinanceModal(prod)}
           />
         )}
@@ -621,7 +759,10 @@ export default function App() {
               if (!customer) setCustomer(scannedCust);
               setCartOpen(true);
             }}
-            onOpenProduct={(prod) => setSelectedProduct(prod)}
+            onOpenProduct={(prod) => {
+              setOpenReviewOnDetail(false);
+              setSelectedProduct(prod);
+            }}
           />
         )}
 
@@ -643,6 +784,13 @@ export default function App() {
             language={language}
             logoUrl={settings.logoUrl}
             onLookupByMobile={(mob) => void fetchCustomerOrders(mob)}
+            onRateProduct={(productId) => {
+              const matched = products.find((p) => p.id === productId);
+              if (matched) {
+                setOpenReviewOnDetail(true);
+                setSelectedProduct(matched);
+              }
+            }}
           />
         )}
       </main>
@@ -660,13 +808,39 @@ export default function App() {
 
       <ProductDetailModal
         product={selectedProduct}
+        pincodes={pincodes}
+        deliveryPincodes={settings.deliveryPincodes}
         isWishlisted={
           selectedProduct ? wishlistIds.includes(selectedProduct.id) : false
         }
-        onClose={() => setSelectedProduct(null)}
+        customer={customer}
+        initialSummary={
+          selectedProduct ? reviewSummaries[selectedProduct.id] : undefined
+        }
+        initialShowReviewForm={openReviewOnDetail}
+        onClose={() => {
+          setSelectedProduct(null);
+          setOpenReviewOnDetail(false);
+          try {
+            const url = new URL(window.location.href);
+            if (url.searchParams.has('product')) {
+              url.searchParams.delete('product');
+              window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+            }
+          } catch {
+            // Ignore history errors
+          }
+        }}
         onToggleWishlist={handleToggleWishlist}
         onAddToCart={handleAddToCart}
+        onBuyNow={handleBuyNow}
         onCheckEmi={(prod) => handleOpenFinanceModal(prod)}
+        onReviewSubmitted={(productId, nextSummary) =>
+          setReviewSummaries((prev) => ({
+            ...prev,
+            [productId]: nextSummary,
+          }))
+        }
       />
 
       <MobileFinanceModal
@@ -678,6 +852,8 @@ export default function App() {
       <CartCheckoutDrawer
         open={cartOpen}
         items={cart}
+        pincodes={pincodes}
+        deliveryPincodes={settings.deliveryPincodes}
         customer={customer}
         appliedQrCode={appliedQrCode}
         onClose={() => setCartOpen(false)}
@@ -736,6 +912,17 @@ export default function App() {
         onSettingsUpdated={(next) => setSettings(next)}
         onTaxonomyUpdated={(next) => setCategoryTaxonomy(next)}
       />
+
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 sm:bottom-6 left-1/2 -translate-x-1/2 z-[70] px-4 py-2.5 rounded-full bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs sm:text-sm font-bold shadow-xl inline-flex items-center gap-2 whitespace-nowrap pointer-events-none"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 dark:text-emerald-600 shrink-0" />
+          <span>{toastMessage}</span>
+        </div>
+      )}
     </div>
   );
 }

@@ -73,6 +73,8 @@ export interface TranslationBundle {
     emptySub: string;
     viewBillBtn: string;
     printBillBtn: string;
+    cancelledLabel: string;
+    cancelledNote: string;
     steps: {
       'Order Placed': string;
       Packed: string;
@@ -198,6 +200,8 @@ const TRANSLATIONS: Record<AppLanguage, TranslationBundle> = {
         'Place an order from your cart or enter your 10-digit mobile number above to view live delivery progress.',
       viewBillBtn: 'View / Print Bill',
       printBillBtn: 'Print Bill',
+      cancelledLabel: 'Order Cancelled',
+      cancelledNote: 'This order was cancelled by the store.',
       steps: {
         'Order Placed': 'Order Placed',
         Packed: 'Packed',
@@ -327,6 +331,8 @@ const TRANSLATIONS: Record<AppLanguage, TranslationBundle> = {
         'कार्ट से ऑर्डर करें या ऊपर अपना 10 अंकों का मोबाइल नंबर डालकर ऑर्डर ट्रैक करें।',
       viewBillBtn: 'बिल देखें / प्रिंट करें',
       printBillBtn: 'बिल प्रिंट करें',
+      cancelledLabel: 'ऑर्डर रद्द किया गया',
+      cancelledNote: 'यह ऑर्डर स्टोर द्वारा रद्द कर दिया गया है।',
       steps: {
         'Order Placed': 'ऑर्डर हुआ',
         Packed: 'पैक हो गया',
@@ -457,6 +463,8 @@ const TRANSLATIONS: Record<AppLanguage, TranslationBundle> = {
         'Cart se order karein ya upar apna 10-digit mobile number dalkar delivery track karein.',
       viewBillBtn: 'Bill Dekhein / Print',
       printBillBtn: 'Bill Print Karein',
+      cancelledLabel: 'Order Cancelled',
+      cancelledNote: 'Yeh order store ke dwara cancel kar diya gaya hai.',
       steps: {
         'Order Placed': 'Order Hua',
         Packed: 'Pack Hua',

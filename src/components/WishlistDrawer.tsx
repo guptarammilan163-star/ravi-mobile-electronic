@@ -1,6 +1,10 @@
 import React from 'react';
 import { Heart, ShoppingCart, Trash2, X } from 'lucide-react';
-import type { Product } from '../types.ts';
+import {
+  getProductColors,
+  getProductImages,
+  type Product,
+} from '../types.ts';
 import { ProductVisual } from './ProductVisual.tsx';
 
 interface WishlistDrawerProps {
@@ -8,7 +12,7 @@ interface WishlistDrawerProps {
   products: Product[];
   onClose: () => void;
   onRemove: (productId: string) => void;
-  onAddToCart: (product: Product) => void;
+  onAddToCart: (product: Product, selectedColor?: string) => void;
 }
 
 export const WishlistDrawer: React.FC<WishlistDrawerProps> = ({
@@ -57,45 +61,49 @@ export const WishlistDrawer: React.FC<WishlistDrawerProps> = ({
               </p>
             </div>
           ) : (
-            products.map((product) => (
-              <div
-                key={product.id}
-                className="flex items-center gap-3 p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
-              >
-                <ProductVisual
-                  imageUrl={product.imageUrl}
-                  title={product.title}
-                  className="w-16 h-16 rounded-xl shrink-0"
-                />
-                <div className="flex-1 min-w-0">
-                  <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white line-clamp-1">
-                    {product.title}
-                  </div>
-                  <div className="text-xs font-bold tabular-nums text-slate-900 dark:text-slate-200 mt-0.5">
-                    ₹{product.price.toLocaleString('en-IN')}
+            products.map((product) => {
+              const defaultColor = getProductColors(product)[0];
+              return (
+                <div
+                  key={product.id}
+                  className="flex items-center gap-3 p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                >
+                  <ProductVisual
+                    imageUrl={getProductImages(product)[0]}
+                    title={product.title}
+                    fit="contain"
+                    className="w-16 h-16 rounded-xl shrink-0 border border-slate-200 dark:border-slate-800"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white line-clamp-1">
+                      {product.title}
+                    </div>
+                    <div className="text-xs font-bold tabular-nums text-slate-900 dark:text-slate-200 mt-0.5">
+                      ₹{product.price.toLocaleString('en-IN')}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onAddToCart(product, defaultColor);
+                        onRemove(product.id);
+                      }}
+                      className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline"
+                    >
+                      <ShoppingCart className="w-3.5 h-3.5" />
+                      <span>Move to Cart</span>
+                    </button>
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      onAddToCart(product);
-                      onRemove(product.id);
-                    }}
-                    className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline"
+                    onClick={() => onRemove(product.id)}
+                    aria-label="Remove from wishlist"
+                    className="p-2 text-slate-400 hover:text-rose-600"
                   >
-                    <ShoppingCart className="w-3.5 h-3.5" />
-                    <span>Move to Cart</span>
+                    <Trash2 className="w-4 h-4" />
                   </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onRemove(product.id)}
-                  aria-label="Remove from wishlist"
-                  className="p-2 text-slate-400 hover:text-rose-600"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

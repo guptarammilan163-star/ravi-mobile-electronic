@@ -1,11 +1,19 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
   DEFAULT_CATEGORY_TAXONOMY,
+  DEFAULT_DELIVERY_PINCODES,
+  DEFAULT_ESTIMATED_DELIVERY_TIME,
   DEFAULT_LOYALTY_TIERS,
   DEFAULT_REPAIR_BANNER_SETTINGS,
   DEFAULT_REPAIR_PARTS,
   ORDER_STATUS_STEPS,
+  computeProductRatingSummary,
+  findServiceablePincode,
+  formatDeliveryAvailableMessage,
   getLoyaltyTierInfo,
+  mergeDeliveryPincodeCodes,
+  mergeWithDefaultServicePincodes,
+  normalizePincode,
   type CategoryTaxonomy,
   type Customer,
   type LoyaltyTierConfig,
@@ -15,6 +23,8 @@ import {
   type OrderStatus,
   type PaymentMethod,
   type Product,
+  type ProductRatingSummary,
+  type ProductReview,
   type RepairPartConfig,
   type RepairPartKey,
   type ServicePincode,
@@ -25,6 +35,7 @@ import {
   mapCustomerRow,
   mapOrderRow,
   mapPincodeRow,
+  mapProductReviewRow,
   mapProductRow,
   mapSettingsRow,
   sanitizeCategory,
@@ -62,6 +73,7 @@ interface EdgeStoreState {
   pincodes: ServicePincode[];
   customers: Customer[];
   orders: Order[];
+  reviews: ProductReview[];
   offlineSales: OfflineSale[];
   adminPinHash: string | null;
   adminLockout: AdminLockoutMeta;
@@ -586,6 +598,11 @@ function buildMetaJson(db: EdgeStoreState): StoreSettingsMetaJson {
         ? db.settings.loyaltyTiers
         : DEFAULT_LOYALTY_TIERS.map((t) => ({ ...t })),
     categoryTaxonomy: db.categoryTaxonomy,
+    deliveryPincodes: mergeDeliveryPincodeCodes(
+      db.pincodes,
+      db.settings.deliveryPincodes,
+    ),
+    defaultPincodesSeeded: true,
     adminPinHash: db.adminPinHash,
     adminLockout: db.adminLockout,
     offlineSales: db.offlineSales,
@@ -593,8 +610,21 @@ function buildMetaJson(db: EdgeStoreState): StoreSettingsMetaJson {
     nextOrderNumber: db.nextOrderNumber,
     customerExtras: db.customerExtras,
     productExtras: db.productExtras,
+    productReviews: db.reviews,
     pendingOtps: activeOtps,
   };
+}
+
+function isMissingReviewsTableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string };
+  const msg = String(e.message || '').toLowerCase();
+  return (
+    e.code === 'PGRST205' ||
+    e.code === '42P01' ||
+    msg.includes('product_reviews') ||
+    msg.includes('does not exist')
+  );
 }
 
 async function saveEdgeSettings(
@@ -626,13 +656,15 @@ async function saveEdgeSettings(
 async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
   const sb = getSupabaseClient(env);
   const supabaseHost = getSupabaseHostname(env);
-  const [settingsRes, prodRes, pinRes, custRes, ordRes] = await Promise.all([
-    sb.from('store_settings').select('*').eq('id', 1).maybeSingle(),
-    sb.from('products').select('*').order('created_at', { ascending: false }),
-    sb.from('service_pincodes').select('*').order('pincode', { ascending: true }),
-    sb.from('customers').select('*').order('created_at', { ascending: false }),
-    sb.from('orders').select('*').order('created_at', { ascending: false }),
-  ]);
+  const [settingsRes, prodRes, pinRes, custRes, ordRes, revRes] =
+    await Promise.all([
+      sb.from('store_settings').select('*').eq('id', 1).maybeSingle(),
+      sb.from('products').select('*').order('created_at', { ascending: false }),
+      sb.from('service_pincodes').select('*').order('pincode', { ascending: true }),
+      sb.from('customers').select('*').order('created_at', { ascending: false }),
+      sb.from('orders').select('*').order('created_at', { ascending: false }),
+      sb.from('product_reviews').select('*').order('created_at', { ascending: false }),
+    ]);
 
   if (settingsRes.error) {
     throwSupabaseError('Supabase read store_settings', settingsRes.error, supabaseHost);
@@ -649,6 +681,9 @@ async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
   if (ordRes.error) {
     throwSupabaseError('Supabase read orders', ordRes.error, supabaseHost);
   }
+  if (revRes.error && !isMissingReviewsTableError(revRes.error)) {
+    throwSupabaseError('Supabase read product_reviews', revRes.error, supabaseHost);
+  }
 
   const { settings, meta } = mapSettingsRow(
     (settingsRes.data as Record<string, unknown> | null) ?? undefined,
@@ -662,6 +697,16 @@ async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
   const pendingOtps: Record<string, PendingOtpMeta> = {
     ...(meta.pendingOtps ?? {}),
   };
+  const reviewsFromTable =
+    !revRes.error && Array.isArray(revRes.data)
+      ? (revRes.data as Record<string, unknown>[]).map(mapProductReviewRow)
+      : [];
+  const reviews =
+    reviewsFromTable.length > 0
+      ? reviewsFromTable
+      : Array.isArray(meta.productReviews)
+        ? meta.productReviews
+        : [];
 
   let productRows = (prodRes.data ?? []) as Record<string, unknown>[];
   if (productRows.length === 0) {
@@ -697,29 +742,45 @@ async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
   }
 
   let pincodeRows = (pinRes.data ?? []) as Record<string, unknown>[];
-  if (pincodeRows.length === 0) {
-    const { data: insertedPins, error: pinErr } = await sb
-      .from('service_pincodes')
-      .insert([
-        {
-          id: crypto.randomUUID(),
-          pincode: '484774',
-          area_name: 'Pondi Kala & Beohari',
-          district: 'Shahdol',
-          delivery_charge: 0,
-          is_active: true,
-        },
-      ])
-      .select('*');
-    if (!pinErr && insertedPins) {
-      pincodeRows = insertedPins as Record<string, unknown>[];
+  if (pincodeRows.length === 0 || !meta.defaultPincodesSeeded) {
+    const existingPinSet = new Set(
+      pincodeRows.map((r) => normalizePincode(r.pincode)),
+    );
+    const missingDefaults = DEFAULT_DELIVERY_PINCODES.filter(
+      (def) => !existingPinSet.has(normalizePincode(def.pincode)),
+    );
+    if (missingDefaults.length > 0) {
+      const { data: insertedPins, error: pinErr } = await sb
+        .from('service_pincodes')
+        .insert(
+          missingDefaults.map((def) => ({
+            id: crypto.randomUUID(),
+            pincode: normalizePincode(def.pincode),
+            area_name: def.villageName,
+            district: def.district,
+            delivery_charge: def.deliveryCharge,
+            is_active: def.isActive,
+          })),
+        )
+        .select('*');
+      if (!pinErr && insertedPins) {
+        pincodeRows = [...pincodeRows, ...(insertedPins as Record<string, unknown>[])];
+      }
     }
   }
 
   const products = productRows.map((r) =>
     mapProductRow(r, productExtras[String(r.id)]),
   );
-  const pincodes = pincodeRows.map(mapPincodeRow);
+  const rawPincodes = pincodeRows.map(mapPincodeRow);
+  const pincodes = mergeWithDefaultServicePincodes(
+    rawPincodes,
+    settings.deliveryPincodes,
+  );
+  settings.deliveryPincodes = mergeDeliveryPincodeCodes(
+    pincodes,
+    settings.deliveryPincodes,
+  );
   const customers = ((custRes.data ?? []) as Record<string, unknown>[]).map((r) =>
     mapCustomerRow(r, customerExtras[String(r.id)]),
   );
@@ -751,6 +812,7 @@ async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
     pincodes,
     customers,
     orders,
+    reviews,
     offlineSales: meta.offlineSales ?? [],
     adminPinHash: meta.adminPinHash ?? null,
     adminLockout: meta.adminLockout ?? { attempts: 0, lockedUntil: 0 },
@@ -764,7 +826,7 @@ async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
     pendingOtps,
   };
 
-  if (!settingsRes.data || !meta.repairBanner) {
+  if (!settingsRes.data || !meta.repairBanner || !meta.defaultPincodesSeeded) {
     await saveEdgeSettings(env, db);
   }
 
@@ -946,6 +1008,17 @@ async function updateEdgeOrder(
   return updated;
 }
 
+async function deleteEdgeOrder(
+  env: CloudflareEnv,
+  id: string,
+  db: EdgeStoreState,
+): Promise<void> {
+  const sb = getSupabaseClient(env);
+  const { error } = await sb.from('orders').delete().eq('id', id);
+  if (error) throw error;
+  db.orders = db.orders.filter((o) => o.id !== id);
+}
+
 function generateUniqueQrId(existingCustomers: Customer[]): string {
   const existingSet = new Set(existingCustomers.map((c) => c.qrId.toUpperCase()));
   for (let i = 0; i < 40; i++) {
@@ -989,7 +1062,10 @@ function evaluateOrderFraud(
     (o) => o.id !== order.id && o.mobile === order.mobile,
   );
   const recentOpenCodCount = sameMobileOrders.filter(
-    (o) => o.paymentMethod === 'COD' && o.status !== 'Delivered',
+    (o) =>
+      o.paymentMethod === 'COD' &&
+      o.status !== 'Delivered' &&
+      o.status !== 'Cancelled',
   ).length;
   if (order.paymentMethod === 'COD' && recentOpenCodCount >= 2) {
     score += 35;
@@ -1300,6 +1376,102 @@ function sanitizeImageDataUrl(dataUrl: string): string {
   return dataUrl;
 }
 
+function normalizeEdgeProductImages(
+  rawImages: unknown,
+  rawSingleImageUrl: unknown,
+): string[] {
+  const candidates: string[] = [];
+  if (Array.isArray(rawImages)) {
+    for (const entry of rawImages) {
+      if (typeof entry === 'string' && entry.trim()) {
+        candidates.push(entry.trim());
+      }
+    }
+  }
+  if (typeof rawSingleImageUrl === 'string' && rawSingleImageUrl.trim()) {
+    candidates.push(rawSingleImageUrl.trim());
+  }
+
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    const resolved = raw.startsWith('data:image/')
+      ? sanitizeImageDataUrl(raw)
+      : raw;
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      deduped.push(resolved);
+    }
+    if (deduped.length >= 5) break;
+  }
+  return deduped.length > 0 ? deduped : ['svg:generic'];
+}
+
+function normalizeEdgeProductColors(rawColors: unknown): string[] {
+  const list: string[] = [];
+  if (Array.isArray(rawColors)) {
+    for (const c of rawColors) {
+      if (typeof c === 'string') list.push(...c.split(','));
+    }
+  } else if (typeof rawColors === 'string') {
+    list.push(...rawColors.split(','));
+  }
+  const seen = new Map<string, string>();
+  for (const item of list) {
+    const clean = item.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) seen.set(key, clean);
+  }
+  return Array.from(seen.values());
+}
+
+async function insertEdgeProductReview(
+  env: CloudflareEnv,
+  reviewInput: Omit<ProductReview, 'id' | 'createdAt'>,
+  db: EdgeStoreState,
+): Promise<ProductReview> {
+  const sb = getSupabaseClient(env);
+  const id = crypto.randomUUID();
+  const createdAt = new Date().toISOString();
+  const fullReview: ProductReview = {
+    ...reviewInput,
+    id,
+    createdAt,
+  };
+
+  const { data, error } = await sb
+    .from('product_reviews')
+    .insert({
+      id,
+      product_id: fullReview.productId,
+      customer_id: fullReview.customerId ?? null,
+      customer_name: fullReview.customerName,
+      customer_mobile: fullReview.customerMobile ?? null,
+      rating: fullReview.rating,
+      comment: fullReview.comment,
+      photos: fullReview.photos ?? [],
+      verified_buyer: Boolean(fullReview.verifiedBuyer),
+      created_at: createdAt,
+    })
+    .select('*')
+    .single();
+
+  if (!error && data) {
+    const saved = mapProductReviewRow(data as Record<string, unknown>);
+    db.reviews = [saved, ...db.reviews.filter((r) => r.id !== saved.id)];
+    return saved;
+  }
+
+  if (error && !isMissingReviewsTableError(error)) {
+    throw error;
+  }
+
+  db.reviews = [fullReview, ...db.reviews];
+  await saveEdgeSettings(env, db);
+  return fullReview;
+}
+
 export async function onRequest(context: PagesEventContext): Promise<Response> {
   const env: CloudflareEnv = (context?.env ?? {}) as CloudflareEnv;
   const request = context.request;
@@ -1489,32 +1661,159 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       );
     }
 
-    // 3. Public Products
+    // 3. Public Products & Product Reviews
     if (method === 'GET' && pathname === '/api/products') {
       const db = await loadEdgeStore(env);
-      return jsonResponse({ products: db.products });
+      const reviewSummaries: Record<string, ProductRatingSummary> = {};
+      for (const p of db.products) {
+        const prodReviews = db.reviews.filter((r) => r.productId === p.id);
+        if (prodReviews.length > 0) {
+          reviewSummaries[p.id] = computeProductRatingSummary(prodReviews);
+        }
+      }
+      return jsonResponse({ products: db.products, reviewSummaries });
+    }
+
+    if (
+      pathname.startsWith('/api/products/') &&
+      pathname.endsWith('/reviews')
+    ) {
+      const rawPid = pathname.slice(
+        '/api/products/'.length,
+        pathname.length - '/reviews'.length,
+      );
+      const productId = decodeURIComponent(rawPid || '').trim();
+      const db = await loadEdgeStore(env);
+
+      if (method === 'GET') {
+        const productReviews = db.reviews
+          .filter((r) => r.productId === productId)
+          .sort(
+            (a, b) =>
+              new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+          );
+        return jsonResponse({
+          reviews: productReviews,
+          summary: computeProductRatingSummary(productReviews),
+        });
+      }
+
+      if (method === 'POST') {
+        const product = db.products.find((p) => p.id === productId);
+        if (!product) {
+          return jsonResponse({ error: 'Product not found.' }, 404);
+        }
+        const body = await readJsonBody(request);
+        const rating = Math.round(Number(body.rating) || 0);
+        if (rating < 1 || rating > 5) {
+          return jsonResponse(
+            { error: 'Please select a star rating from 1 to 5.' },
+            400,
+          );
+        }
+        const comment = String(body.comment || '').trim().slice(0, 1000);
+        if (comment.length < 2) {
+          return jsonResponse(
+            { error: 'Please write a short review comment.' },
+            400,
+          );
+        }
+        const customerId = String(body.customerId || '').trim() || undefined;
+        const customerMobile =
+          String(body.customerMobile || '').replace(/\D/g, '') || undefined;
+        let customerName = String(body.customerName || '').trim().slice(0, 80);
+        if (!customerName && customerId) {
+          customerName =
+            db.customers.find((c) => c.id === customerId)?.name || '';
+        }
+        if (!customerName) {
+          return jsonResponse(
+            { error: 'Please enter your name for the review.' },
+            400,
+          );
+        }
+
+        const rawPhotos = Array.isArray(body.photos)
+          ? (body.photos as unknown[])
+          : [];
+        const photos: string[] = [];
+        for (const p of rawPhotos.slice(0, 3)) {
+          if (typeof p === 'string' && p.startsWith('data:image/') && p.length <= 650_000) {
+            photos.push(sanitizeImageDataUrl(p));
+          }
+        }
+
+        const verifiedBuyer = db.orders.some(
+          (o) =>
+            o.status !== 'Cancelled' &&
+            ((customerId && o.customerId === customerId) ||
+              (customerMobile && o.mobile === customerMobile)) &&
+            o.items.some((i) => i.productId === productId),
+        );
+
+        const savedReview = await insertEdgeProductReview(
+          env,
+          {
+            productId,
+            customerId,
+            customerName,
+            customerMobile,
+            rating,
+            comment,
+            ...(photos.length > 0 ? { photos } : {}),
+            verifiedBuyer,
+          },
+          db,
+        );
+
+        const productReviews = db.reviews
+          .filter((r) => r.productId === productId)
+          .sort(
+            (a, b) =>
+              new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+          );
+        return jsonResponse(
+          {
+            review: savedReview,
+            reviews: productReviews,
+            summary: computeProductRatingSummary(productReviews),
+          },
+          201,
+        );
+      }
     }
 
     // 4. Public Pincodes & Pincode Check
     if (method === 'GET' && pathname === '/api/pincodes') {
       const db = await loadEdgeStore(env);
-      return jsonResponse({ pincodes: db.pincodes });
+      return jsonResponse({
+        pincodes: db.pincodes,
+        deliveryPincodes: db.settings.deliveryPincodes ?? [],
+      });
     }
 
     if (method === 'GET' && pathname === '/api/pincodes/check') {
-      const pin = String(url.searchParams.get('pincode') || '').trim();
+      const pin = normalizePincode(url.searchParams.get('pincode'));
       const db = await loadEdgeStore(env);
-      const matched = db.pincodes.find(
-        (p) => p.pincode === pin && p.isActive,
+      const matched = findServiceablePincode(
+        pin,
+        db.pincodes,
+        db.settings.deliveryPincodes,
       );
       if (!matched) {
         return jsonResponse({
+          available: false,
           serviceable: false,
           message:
-            'Abhi delivery sirf local area (Pondi Kala / Beohari) me uplabdh hai.',
+            'Abhi delivery sirf local area (Jaisinghnagar / Beohari / Bansagar - 484774, 484665, 484771) me uplabdh hai.',
         });
       }
-      return jsonResponse({ serviceable: true, pincode: matched });
+      return jsonResponse({
+        available: true,
+        serviceable: true,
+        pincode: matched,
+        message: formatDeliveryAvailableMessage(matched),
+      });
     }
 
     // 5. Visual Camera Search
@@ -1954,7 +2253,7 @@ Guidelines:
       const customerName = String(body.customerName || '').trim();
       const mobile = String(body.mobile || '').replace(/\D/g, '');
       const address = String(body.address || '').trim();
-      const pincode = String(body.pincode || '').trim();
+      const pincode = normalizePincode(body.pincode);
       const qrCodeUsed = String(body.qrCodeUsed || '')
         .trim()
         .toUpperCase();
@@ -1978,14 +2277,16 @@ Guidelines:
       }
 
       const db = await loadEdgeStore(env);
-      const servicePin = db.pincodes.find(
-        (p) => p.pincode === pincode && p.isActive,
+      const servicePin = findServiceablePincode(
+        pincode,
+        db.pincodes,
+        db.settings.deliveryPincodes,
       );
       if (!servicePin) {
         return jsonResponse(
           {
             error:
-              'Abhi delivery sirf local area (Pondi Kala / Beohari) me uplabdh hai.',
+              'Abhi delivery sirf local area (Jaisinghnagar / Beohari / Bansagar - 484774, 484665, 484771) me uplabdh hai.',
           },
           400,
         );
@@ -2018,6 +2319,7 @@ Guidelines:
       for (const rawItem of rawItems as Array<{
         productId?: string;
         quantity?: number;
+        selectedColor?: string;
       }>) {
         const product = db.products.find((p) => p.id === rawItem.productId);
         const qty = Math.max(1, Math.min(20, Number(rawItem.quantity) || 1));
@@ -2031,6 +2333,11 @@ Guidelines:
           );
           qrDiscountAmount += Math.round((lineTotal * effectivePct) / 100);
         }
+        const selectedColor =
+          typeof rawItem.selectedColor === 'string' &&
+          rawItem.selectedColor.trim()
+            ? rawItem.selectedColor.trim().slice(0, 40)
+            : undefined;
         orderItems.push({
           productId: product.id,
           title: product.title,
@@ -2038,6 +2345,7 @@ Guidelines:
           quantity: qty,
           qrDiscountPercent: product.qrDiscountPercent,
           imageUrl: product.imageUrl,
+          ...(selectedColor ? { selectedColor } : {}),
         });
       }
 
@@ -2825,17 +3133,19 @@ ${taxonomyList}
         );
       }
 
-      let imageUrl = String(body.imageUrl || '').trim();
-      if (imageUrl.startsWith('data:image/')) {
-        imageUrl = sanitizeImageDataUrl(imageUrl);
-      } else if (!imageUrl) {
-        imageUrl = 'svg:generic';
-      }
+      const images = normalizeEdgeProductImages(body.images, body.imageUrl);
+      const imageUrl = images[0] || 'svg:generic';
+      const colors = normalizeEdgeProductColors(body.colors);
 
       const db = await loadEdgeStore(env);
       const sb = getSupabaseClient(env);
       const id = crypto.randomUUID();
-      db.productExtras[id] = { attributes, featuredPriority };
+      db.productExtras[id] = {
+        attributes,
+        featuredPriority,
+        images,
+        ...(colors.length > 0 ? { colors } : {}),
+      };
 
       const { data, error } = await sb
         .from('products')
@@ -2914,11 +3224,24 @@ ${taxonomyList}
             Math.max(5, Math.round(body.qrDiscountPercent)),
           );
         }
-        if (typeof body.imageUrl === 'string' && body.imageUrl.trim()) {
-          const rawImg = body.imageUrl.trim();
-          product.imageUrl = rawImg.startsWith('data:image/')
-            ? sanitizeImageDataUrl(rawImg)
-            : rawImg;
+        if (Array.isArray(body.images)) {
+          const nextImages = normalizeEdgeProductImages(
+            body.images,
+            body.imageUrl,
+          );
+          product.images = nextImages;
+          product.imageUrl = nextImages[0] || 'svg:generic';
+        } else if (typeof body.imageUrl === 'string' && body.imageUrl.trim()) {
+          const nextImages = normalizeEdgeProductImages(
+            [body.imageUrl],
+            body.imageUrl,
+          );
+          product.images = nextImages;
+          product.imageUrl = nextImages[0] || 'svg:generic';
+        }
+        if (body.colors !== undefined) {
+          const nextColors = normalizeEdgeProductColors(body.colors);
+          product.colors = nextColors.length > 0 ? nextColors : undefined;
         }
         if (typeof body.inStock === 'boolean') {
           product.inStock = body.inStock;
@@ -2936,6 +3259,10 @@ ${taxonomyList}
         db.productExtras[id] = {
           attributes: product.attributes,
           featuredPriority: product.featuredPriority,
+          images: product.images,
+          ...(product.colors && product.colors.length > 0
+            ? { colors: product.colors }
+            : {}),
         };
 
         const { data, error } = await sb
@@ -3008,7 +3335,9 @@ ${taxonomyList}
 
       const cutoffMs = now - daysBack * 24 * 60 * 60 * 1000;
       const recentOrders = db.orders.filter(
-        (o) => new Date(o.createdAt).getTime() >= cutoffMs,
+        (o) =>
+          o.status !== 'Cancelled' &&
+          new Date(o.createdAt).getTime() >= cutoffMs,
       );
       const recentOffline = db.offlineSales.filter(
         (s) => new Date(s.createdAt).getTime() >= cutoffMs,
@@ -3251,25 +3580,29 @@ ${taxonomyList}
     // 20. Admin Pincodes POST, PATCH, DELETE
     if (method === 'POST' && pathname === '/api/admin/pincodes') {
       const body = await readJsonBody(request);
-      const pincode = String(body.pincode || '').trim();
-      const villageName = String(body.villageName || '').trim();
+      const pincode = normalizePincode(body.pincode);
+      const villageName =
+        String(body.villageName || '').trim() || 'Local Service Area';
       const district: 'Shahdol' | 'Umaria' =
         body.district === 'Umaria' ? 'Umaria' : 'Shahdol';
       const deliveryCharge = Math.max(
         0,
         Math.round(Number(body.deliveryCharge) || 0),
       );
+      const estimatedDeliveryTime =
+        String(body.estimatedDeliveryTime || '').trim() ||
+        DEFAULT_ESTIMATED_DELIVERY_TIME;
       const isActive = body.isActive !== false;
 
-      if (!/^\d{6}$/.test(pincode) || !villageName) {
+      if (!/^\d{6}$/.test(pincode)) {
         return jsonResponse(
-          { error: 'Valid 6-digit Pincode and Village/Area Name required.' },
+          { error: 'Valid 6-digit Pincode is required.' },
           400,
         );
       }
 
       const db = await loadEdgeStore(env);
-      if (db.pincodes.some((p) => p.pincode === pincode)) {
+      if (db.pincodes.some((p) => normalizePincode(p.pincode) === pincode)) {
         return jsonResponse(
           { error: `Pincode ${pincode} is already added.` },
           409,
@@ -3291,7 +3624,16 @@ ${taxonomyList}
         .single();
       if (error) throw error;
 
-      const saved = mapPincodeRow(data as Record<string, unknown>);
+      const saved: ServicePincode = {
+        ...mapPincodeRow(data as Record<string, unknown>),
+        estimatedDeliveryTime,
+      };
+      db.pincodes.push(saved);
+      db.settings.deliveryPincodes = mergeDeliveryPincodeCodes(
+        db.pincodes,
+        db.settings.deliveryPincodes,
+      );
+      await saveEdgeSettings(env, db);
       return jsonResponse({ pincode: saved }, 201);
     }
 
@@ -3308,40 +3650,126 @@ ${taxonomyList}
           return jsonResponse({ error: 'Pincode not found.' }, 404);
         }
         const body = await readJsonBody(request);
+        if (body.pincode !== undefined) {
+          const nextPin = normalizePincode(body.pincode);
+          if (!/^\d{6}$/.test(nextPin)) {
+            return jsonResponse(
+              { error: 'Valid 6-digit Pincode is required.' },
+              400,
+            );
+          }
+          const conflict = db.pincodes.find(
+            (p) => p.id !== target.id && normalizePincode(p.pincode) === nextPin,
+          );
+          if (conflict) {
+            return jsonResponse(
+              { error: `Pincode ${nextPin} already exists.` },
+              409,
+            );
+          }
+          target.pincode = nextPin;
+        }
         if (typeof body.isActive === 'boolean') {
           target.isActive = body.isActive;
         }
-        if (typeof body.deliveryCharge === 'number') {
-          target.deliveryCharge = Math.max(0, Math.round(body.deliveryCharge));
+        if (body.deliveryCharge !== undefined) {
+          target.deliveryCharge = Math.max(
+            0,
+            Math.round(Number(body.deliveryCharge) || 0),
+          );
         }
-        if (typeof body.villageName === 'string' && body.villageName.trim()) {
-          target.villageName = body.villageName.trim();
+        if (typeof body.villageName === 'string') {
+          target.villageName = body.villageName.trim() || 'Local Service Area';
         }
-        const { data, error } = await sb
-          .from('service_pincodes')
-          .update({
-            pincode: target.pincode,
-            area_name: target.villageName,
-            district: target.district,
-            delivery_charge: target.deliveryCharge,
-            is_active: target.isActive,
-          })
-          .eq('id', id)
-          .select('*')
-          .single();
-        if (error) throw error;
+        if (body.district === 'Umaria' || body.district === 'Shahdol') {
+          target.district = body.district;
+        }
+        if (typeof body.estimatedDeliveryTime === 'string') {
+          target.estimatedDeliveryTime =
+            body.estimatedDeliveryTime.trim() || DEFAULT_ESTIMATED_DELIVERY_TIME;
+        }
 
-        return jsonResponse({
-          pincode: mapPincodeRow(data as Record<string, unknown>),
-        });
+        const isUuid =
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+            id,
+          );
+        let rowData: Record<string, unknown> | null = null;
+        if (isUuid) {
+          const { data, error } = await sb
+            .from('service_pincodes')
+            .update({
+              pincode: normalizePincode(target.pincode),
+              area_name: target.villageName || 'Local Service Area',
+              district: target.district,
+              delivery_charge: target.deliveryCharge,
+              is_active: target.isActive,
+            })
+            .eq('id', id)
+            .select('*')
+            .maybeSingle();
+          if (error) throw error;
+          rowData = (data as Record<string, unknown> | null) ?? null;
+        }
+        if (!rowData) {
+          const { data, error } = await sb
+            .from('service_pincodes')
+            .insert({
+              id: crypto.randomUUID(),
+              pincode: normalizePincode(target.pincode),
+              area_name: target.villageName || 'Local Service Area',
+              district: target.district,
+              delivery_charge: target.deliveryCharge,
+              is_active: target.isActive,
+            })
+            .select('*')
+            .single();
+          if (error) throw error;
+          rowData = data as Record<string, unknown>;
+        }
+
+        const updated: ServicePincode = {
+          ...mapPincodeRow(rowData),
+          estimatedDeliveryTime:
+            target.estimatedDeliveryTime || DEFAULT_ESTIMATED_DELIVERY_TIME,
+        };
+        db.pincodes = db.pincodes.map((p) =>
+          p.id === id || normalizePincode(p.pincode) === updated.pincode
+            ? updated
+            : p,
+        );
+        db.settings.deliveryPincodes = mergeDeliveryPincodeCodes(
+          db.pincodes,
+          db.settings.deliveryPincodes,
+        );
+        await saveEdgeSettings(env, db);
+        return jsonResponse({ pincode: updated });
       }
 
       if (method === 'DELETE') {
-        if (!db.pincodes.some((p) => p.id === id)) {
+        const target = db.pincodes.find((p) => p.id === id);
+        if (!target) {
           return jsonResponse({ error: 'Pincode not found.' }, 404);
         }
-        const { error } = await sb.from('service_pincodes').delete().eq('id', id);
-        if (error) throw error;
+        const isUuid =
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+            id,
+          );
+        if (isUuid) {
+          const { error } = await sb.from('service_pincodes').delete().eq('id', id);
+          if (error) throw error;
+        }
+        db.pincodes = db.pincodes.filter((p) => p.id !== id);
+        const removedCode = normalizePincode(target.pincode);
+        db.settings.deliveryPincodes = mergeDeliveryPincodeCodes(
+          db.pincodes,
+          (db.settings.deliveryPincodes ?? []).filter((entry) => {
+            if (typeof entry === 'string' || typeof entry === 'number') {
+              return normalizePincode(entry) !== removedCode;
+            }
+            return normalizePincode(entry?.pincode) !== removedCode;
+          }),
+        );
+        await saveEdgeSettings(env, db);
         return jsonResponse({ ok: true });
       }
     }
@@ -3442,13 +3870,37 @@ Return JSON:
         }
         const body = await readJsonBody(request);
         const status = String(body.status || '') as OrderStatus;
-        if (!ORDER_STATUS_STEPS.includes(status)) {
+        if (status !== 'Cancelled' && !ORDER_STATUS_STEPS.includes(status)) {
           return jsonResponse({ error: 'Invalid order status.' }, 400);
         }
+        const prevStatus = order.status;
         order.status = status;
         order.updatedAt = new Date().toISOString();
+
+        if (status === 'Cancelled' && prevStatus !== 'Cancelled') {
+          const sb = getSupabaseClient(env);
+          for (const item of order.items) {
+            const prod = db.products.find((p) => p.id === item.productId);
+            if (prod && !prod.inStock) {
+              prod.inStock = true;
+              await sb
+                .from('products')
+                .update({ in_stock: true })
+                .eq('id', prod.id);
+            }
+          }
+        }
+
         const updated = await updateEdgeOrder(env, order, db);
         return jsonResponse({ order: updated });
+      }
+
+      if (method === 'DELETE' && !action) {
+        if (!order) {
+          return jsonResponse({ error: 'Order not found.' }, 404);
+        }
+        await deleteEdgeOrder(env, order.id, db);
+        return jsonResponse({ ok: true, id: order.id });
       }
 
       if (method === 'PATCH' && action === 'bill') {

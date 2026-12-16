@@ -1,5 +1,14 @@
 import React, { useState } from 'react';
-import { Check, FileText, Package, Printer, Search, Truck } from 'lucide-react';
+import {
+  Check,
+  FileText,
+  Package,
+  Printer,
+  Search,
+  Star,
+  Truck,
+  XCircle,
+} from 'lucide-react';
 import { getTranslations, type AppLanguage } from '../lib/i18n.ts';
 import {
   ORDER_STATUS_STEPS,
@@ -14,6 +23,7 @@ interface OrdersViewProps {
   language?: AppLanguage;
   logoUrl?: string;
   onLookupByMobile: (mobile: string) => void;
+  onRateProduct?: (productId: string) => void;
 }
 
 export const OrdersView: React.FC<OrdersViewProps> = ({
@@ -22,6 +32,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   language = 'en',
   logoUrl,
   onLookupByMobile,
+  onRateProduct,
 }) => {
   const t = getTranslations(language);
   const [lookupMobile, setLookupMobile] = useState(customer?.mobile || '');
@@ -86,6 +97,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       ) : (
         <div className="space-y-5">
           {orders.map((order) => {
+            const isCancelled = order.status === 'Cancelled';
             const activeStepIndex = Math.max(
               0,
               ORDER_STATUS_STEPS.indexOf(order.status),
@@ -98,10 +110,16 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               >
                 <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
                   <div>
-                    <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                       <span className="font-mono font-bold text-slate-900 dark:text-white">
                         {order.orderNumber}
                       </span>
+                      {isCancelled && (
+                        <span className="px-2 py-0.5 rounded-lg bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 text-[11px] font-bold inline-flex items-center gap-1">
+                          <XCircle className="w-3 h-3" />
+                          <span>{t.orders.cancelledLabel}</span>
+                        </span>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span>
                         {new Date(order.createdAt).toLocaleString('en-IN', {
@@ -156,61 +174,98 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   </div>
                 </div>
 
-                <div className="py-2">
-                  <div className="grid grid-cols-4 gap-2 relative">
-                    {ORDER_STATUS_STEPS.map((step, idx) => {
-                      const completed = idx <= activeStepIndex;
-                      const isCurrent = idx === activeStepIndex;
-                      const stepLabel = t.orders.steps[step] || step;
-                      return (
-                        <div
-                          key={step}
-                          className="flex flex-col items-center text-center relative"
-                        >
-                          <div
-                            className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold transition-colors ${
-                              completed
-                                ? isCurrent
-                                  ? 'bg-rose-600 text-white ring-4 ring-rose-600/20'
-                                  : 'bg-blue-700 text-white'
-                                : 'bg-slate-100 dark:bg-slate-800 text-slate-400'
-                            }`}
-                          >
-                            {completed ? (
-                              idx === 2 ? (
-                                <Truck className="w-4 h-4" />
-                              ) : (
-                                <Check className="w-4 h-4" />
-                              )
-                            ) : (
-                              idx + 1
-                            )}
-                          </div>
-                          <span
-                            className={`mt-2 text-[11px] leading-tight font-medium ${
-                              completed
-                                ? 'text-slate-900 dark:text-white font-semibold'
-                                : 'text-slate-400 dark:text-slate-500'
-                            }`}
-                          >
-                            {stepLabel}
-                          </span>
-                        </div>
-                      );
-                    })}
+                {isCancelled ? (
+                  <div className="rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 px-4 py-3 flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-rose-100 dark:bg-rose-900/60 text-rose-600 dark:text-rose-300 flex items-center justify-center shrink-0">
+                      <XCircle className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <div className="text-sm font-bold text-rose-700 dark:text-rose-300">
+                        {t.orders.cancelledLabel}
+                      </div>
+                      <p className="text-xs text-rose-600/90 dark:text-rose-400">
+                        {t.orders.cancelledNote}
+                      </p>
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="py-2">
+                    <div className="grid grid-cols-4 gap-2 relative">
+                      {ORDER_STATUS_STEPS.map((step, idx) => {
+                        const completed = idx <= activeStepIndex;
+                        const isCurrent = idx === activeStepIndex;
+                        const stepLabel =
+                          t.orders.steps[step as keyof typeof t.orders.steps] ||
+                          step;
+                        return (
+                          <div
+                            key={step}
+                            className="flex flex-col items-center text-center relative"
+                          >
+                            <div
+                              className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold transition-colors ${
+                                completed
+                                  ? isCurrent
+                                    ? 'bg-rose-600 text-white ring-4 ring-rose-600/20'
+                                    : 'bg-blue-700 text-white'
+                                  : 'bg-slate-100 dark:bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              {completed ? (
+                                idx === 2 ? (
+                                  <Truck className="w-4 h-4" />
+                                ) : (
+                                  <Check className="w-4 h-4" />
+                                )
+                              ) : (
+                                idx + 1
+                              )}
+                            </div>
+                            <span
+                              className={`mt-2 text-[11px] leading-tight font-medium ${
+                                completed
+                                  ? 'text-slate-900 dark:text-white font-semibold'
+                                  : 'text-slate-400 dark:text-slate-500'
+                              }`}
+                            >
+                              {stepLabel}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
                   {order.items.map((item, idx) => (
                     <div
                       key={`${item.productId}-${idx}`}
-                      className="flex items-center justify-between text-xs sm:text-sm text-slate-700 dark:text-slate-300"
+                      className="flex items-center justify-between gap-2 text-xs sm:text-sm text-slate-700 dark:text-slate-300"
                     >
-                      <span className="truncate pr-4">
-                        {item.title}{' '}
-                        <span className="text-slate-400">× {item.quantity}</span>
-                      </span>
+                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                        <span className="truncate">
+                          {item.title}{' '}
+                          <span className="text-slate-400">
+                            × {item.quantity}
+                          </span>
+                        </span>
+                        {item.selectedColor && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold text-slate-600 dark:text-slate-300 shrink-0">
+                            {item.selectedColor}
+                          </span>
+                        )}
+                        {onRateProduct && !isCancelled && (
+                          <button
+                            type="button"
+                            onClick={() => onRateProduct(item.productId)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors shrink-0"
+                          >
+                            <Star className="w-3 h-3 fill-current" />
+                            <span>Rate &amp; Review</span>
+                          </button>
+                        )}
+                      </div>
                       <span className="font-mono tabular-nums shrink-0">
                         ₹{(item.price * item.quantity).toLocaleString('en-IN')}
                       </span>

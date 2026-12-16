@@ -9,7 +9,8 @@ export type OrderStatus =
   | 'Order Placed'
   | 'Packed'
   | 'Out for Delivery'
-  | 'Delivered';
+  | 'Delivered'
+  | 'Cancelled';
 
 export type PaymentMethod = 'COD' | 'UPI';
 
@@ -110,6 +111,15 @@ export const DEFAULT_REPAIR_BANNER_SETTINGS: RepairBannerSettings = {
   parts: DEFAULT_REPAIR_PARTS,
 };
 
+export interface ServicePincodeRule {
+  pincode: string;
+  villageName?: string;
+  district?: 'Shahdol' | 'Umaria';
+  deliveryCharge: number;
+  estimatedDeliveryTime: string;
+  isActive?: boolean;
+}
+
 export interface StoreSettings {
   offerTickerText: string;
   offerTickerEnabled: boolean;
@@ -122,6 +132,7 @@ export interface StoreSettings {
   referralRewardFriend?: number;
   loyaltyTiers?: LoyaltyTierConfig[];
   repairBanner?: RepairBannerSettings;
+  deliveryPincodes?: Array<string | ServicePincodeRule>;
 }
 
 export interface Product {
@@ -137,10 +148,119 @@ export interface Product {
   discountPercent: number;
   qrDiscountPercent: number; // 5 to 25
   imageUrl: string;
+  images?: string[];
+  colors?: string[];
   inStock: boolean;
   isFeatured?: boolean;
   featuredPriority?: number;
   createdAt: string;
+}
+
+export interface ProductReview {
+  id: string;
+  productId: string;
+  customerId?: string;
+  customerName: string;
+  customerMobile?: string;
+  rating: number; // 1 to 5
+  comment: string;
+  photos?: string[];
+  verifiedBuyer?: boolean;
+  createdAt: string;
+}
+
+export interface ProductRatingSummary {
+  averageRating: number;
+  totalCount: number;
+  reviewCount: number;
+  breakdown: Record<1 | 2 | 3 | 4 | 5, number>;
+}
+
+export function getProductImages(
+  product: Pick<Product, 'imageUrl' | 'images'>,
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const push = (val?: string) => {
+    const clean = typeof val === 'string' ? val.trim() : '';
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    result.push(clean);
+  };
+  if (Array.isArray(product.images)) {
+    for (const img of product.images) {
+      push(img);
+    }
+  }
+  push(product.imageUrl);
+  if (result.length === 0) {
+    result.push('svg:generic');
+  }
+  return result.slice(0, 5);
+}
+
+export function getProductColors(
+  product: Pick<Product, 'colors' | 'attributes'>,
+): string[] {
+  const seen = new Map<string, string>();
+  const addColor = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) seen.set(key, clean);
+  };
+  if (Array.isArray(product.colors)) {
+    for (const c of product.colors) {
+      if (typeof c === 'string') addColor(c);
+    }
+  }
+  if (seen.size === 0 && product.attributes?.color) {
+    for (const part of product.attributes.color.split(/[,/|]+/)) {
+      addColor(part);
+    }
+  }
+  return Array.from(seen.values());
+}
+
+export function computeProductRatingSummary(
+  reviews: ProductReview[],
+): ProductRatingSummary {
+  const breakdown: Record<1 | 2 | 3 | 4 | 5, number> = {
+    1: 0,
+    2: 0,
+    3: 0,
+    4: 0,
+    5: 0,
+  };
+  if (reviews.length === 0) {
+    return {
+      averageRating: 0,
+      totalCount: 0,
+      reviewCount: 0,
+      breakdown,
+    };
+  }
+  let sum = 0;
+  let reviewCount = 0;
+  for (const r of reviews) {
+    const star = Math.min(5, Math.max(1, Math.round(Number(r.rating) || 5))) as
+      | 1
+      | 2
+      | 3
+      | 4
+      | 5;
+    breakdown[star] += 1;
+    sum += star;
+    if (r.comment && r.comment.trim().length > 0) {
+      reviewCount += 1;
+    }
+  }
+  return {
+    averageRating: Math.round((sum / reviews.length) * 10) / 10,
+    totalCount: reviews.length,
+    reviewCount,
+    breakdown,
+  };
 }
 
 export interface ServicePincode {
@@ -149,8 +269,336 @@ export interface ServicePincode {
   villageName: string;
   district: 'Shahdol' | 'Umaria';
   deliveryCharge: number;
+  estimatedDeliveryTime?: string;
   isActive: boolean;
   createdAt: string;
+}
+
+export const DEFAULT_ESTIMATED_DELIVERY_TIME = 'Same Day / 2-4 Hours';
+
+export const DEFAULT_DELIVERY_PINCODES: ServicePincode[] = [
+  {
+    id: 'default-484774',
+    pincode: '484774',
+    villageName: 'Jaisinghnagar',
+    district: 'Shahdol',
+    deliveryCharge: 0,
+    estimatedDeliveryTime: 'Same Day / 2-4 Hours',
+    isActive: true,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  },
+  {
+    id: 'default-484665',
+    pincode: '484665',
+    villageName: 'Beohari',
+    district: 'Shahdol',
+    deliveryCharge: 0,
+    estimatedDeliveryTime: 'Same Day / 2-4 Hours',
+    isActive: true,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  },
+  {
+    id: 'default-484771',
+    pincode: '484771',
+    villageName: 'Bansagar',
+    district: 'Shahdol',
+    deliveryCharge: 0,
+    estimatedDeliveryTime: '1-2 Days',
+    isActive: true,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  },
+];
+
+export const DEFAULT_DELIVERY_PINCODE_CODES: string[] =
+  DEFAULT_DELIVERY_PINCODES.map((p) => p.pincode);
+
+export const DEFAULT_DELIVERY_PINCODE_RULES: ServicePincodeRule[] =
+  DEFAULT_DELIVERY_PINCODES.map((p) => ({
+    pincode: p.pincode,
+    villageName: p.villageName,
+    district: p.district,
+    deliveryCharge: p.deliveryCharge,
+    estimatedDeliveryTime:
+      p.estimatedDeliveryTime || DEFAULT_ESTIMATED_DELIVERY_TIME,
+    isActive: p.isActive,
+  }));
+
+export const DEFAULT_SETTINGS: StoreSettings = {
+  offerTickerText:
+    '🎉 Offer: QR Card se kharidari par payein 5% se 25% tak ki chhoot! | Pondi Kala & Beohari me Fast Delivery | 0% मोबाइल फाइनेंस सुविधा उपलब्ध है',
+  offerTickerEnabled: true,
+  logoUrl: '',
+  deliveryPincodes: DEFAULT_DELIVERY_PINCODE_RULES.map((r) => ({ ...r })),
+};
+
+export function normalizePincode(value: unknown): string {
+  return (value ?? '').toString().trim();
+}
+
+export function parseDeliveryPincodeEntries(
+  rawEntries?: unknown[],
+): ServicePincodeRule[] {
+  const map = new Map<string, ServicePincodeRule>();
+  if (!Array.isArray(rawEntries)) return [];
+
+  for (const entry of rawEntries) {
+    if (typeof entry === 'string' || typeof entry === 'number') {
+      const clean = normalizePincode(entry);
+      if (!/^\d{6}$/.test(clean)) continue;
+      const preset = DEFAULT_DELIVERY_PINCODES.find(
+        (d) => normalizePincode(d.pincode) === clean,
+      );
+      if (!map.has(clean)) {
+        map.set(clean, {
+          pincode: clean,
+          villageName: preset?.villageName || 'Local Service Area',
+          district: preset?.district || 'Shahdol',
+          deliveryCharge: preset?.deliveryCharge ?? 0,
+          estimatedDeliveryTime:
+            preset?.estimatedDeliveryTime || DEFAULT_ESTIMATED_DELIVERY_TIME,
+          isActive: true,
+        });
+      }
+      continue;
+    }
+
+    if (entry && typeof entry === 'object') {
+      const obj = entry as Record<string, unknown>;
+      const clean = normalizePincode(obj.pincode ?? obj.pin ?? obj.code);
+      if (!/^\d{6}$/.test(clean)) continue;
+      const preset = DEFAULT_DELIVERY_PINCODES.find(
+        (d) => normalizePincode(d.pincode) === clean,
+      );
+      const rawArea = String(
+        obj.villageName ?? obj.areaName ?? obj.area_name ?? '',
+      ).trim();
+      const rawTime = String(
+        obj.estimatedDeliveryTime ??
+          obj.deliveryTime ??
+          obj.estimatedTime ??
+          '',
+      ).trim();
+      const rawCharge =
+        obj.deliveryCharge !== undefined
+          ? Number(obj.deliveryCharge)
+          : obj.delivery_charge !== undefined
+            ? Number(obj.delivery_charge)
+            : preset?.deliveryCharge ?? 0;
+
+      map.set(clean, {
+        pincode: clean,
+        villageName: rawArea || preset?.villageName || 'Local Service Area',
+        district: obj.district === 'Umaria' ? 'Umaria' : preset?.district || 'Shahdol',
+        deliveryCharge: Math.max(0, Math.round(Number.isFinite(rawCharge) ? rawCharge : 0)),
+        estimatedDeliveryTime:
+          rawTime ||
+          preset?.estimatedDeliveryTime ||
+          DEFAULT_ESTIMATED_DELIVERY_TIME,
+        isActive: obj.isActive !== false && obj.is_active !== false,
+      });
+    }
+  }
+
+  return Array.from(map.values());
+}
+
+export function mergeDeliveryPincodeCodes(
+  pincodes: ServicePincode[],
+  settingsEntries?: unknown[],
+): ServicePincodeRule[] {
+  const byPin = new Map<string, ServicePincodeRule>();
+
+  for (const def of DEFAULT_DELIVERY_PINCODES) {
+    const clean = normalizePincode(def.pincode);
+    byPin.set(clean, {
+      pincode: clean,
+      villageName: def.villageName,
+      district: def.district,
+      deliveryCharge: def.deliveryCharge,
+      estimatedDeliveryTime:
+        def.estimatedDeliveryTime || DEFAULT_ESTIMATED_DELIVERY_TIME,
+      isActive: def.isActive,
+    });
+  }
+
+  for (const parsed of parseDeliveryPincodeEntries(settingsEntries)) {
+    byPin.set(parsed.pincode, parsed);
+  }
+
+  for (const p of pincodes) {
+    const clean = normalizePincode(p.pincode);
+    if (!/^\d{6}$/.test(clean)) continue;
+    const prev = byPin.get(clean);
+    byPin.set(clean, {
+      pincode: clean,
+      villageName:
+        (p.villageName || '').trim() ||
+        prev?.villageName ||
+        'Local Service Area',
+      district: p.district === 'Umaria' ? 'Umaria' : 'Shahdol',
+      deliveryCharge: Math.max(0, Math.round(Number(p.deliveryCharge) || 0)),
+      estimatedDeliveryTime:
+        (p.estimatedDeliveryTime || '').trim() ||
+        prev?.estimatedDeliveryTime ||
+        DEFAULT_ESTIMATED_DELIVERY_TIME,
+      isActive: p.isActive !== false,
+    });
+  }
+
+  return Array.from(byPin.values()).sort((a, b) =>
+    a.pincode.localeCompare(b.pincode),
+  );
+}
+
+export function mergeWithDefaultServicePincodes(
+  pincodes: ServicePincode[],
+  settingsEntries?: unknown[],
+): ServicePincode[] {
+  const settingsRules = new Map<string, ServicePincodeRule>();
+  for (const rule of parseDeliveryPincodeEntries(settingsEntries)) {
+    settingsRules.set(rule.pincode, rule);
+  }
+
+  const defaultMap = new Map<string, ServicePincode>();
+  for (const def of DEFAULT_DELIVERY_PINCODES) {
+    defaultMap.set(normalizePincode(def.pincode), def);
+  }
+
+  const byPin = new Map<string, ServicePincode>();
+  for (const p of pincodes) {
+    const clean = normalizePincode(p.pincode);
+    if (!clean) continue;
+    const rule = settingsRules.get(clean);
+    const def = defaultMap.get(clean);
+    const cleanArea = (p.villageName || '').trim();
+    const resolvedArea =
+      !cleanArea || cleanArea === 'Pondi Kala & Beohari'
+        ? rule?.villageName || def?.villageName || 'Local Service Area'
+        : cleanArea;
+
+    byPin.set(clean, {
+      ...p,
+      pincode: clean,
+      villageName: resolvedArea,
+      estimatedDeliveryTime:
+        (p.estimatedDeliveryTime || '').trim() ||
+        rule?.estimatedDeliveryTime ||
+        def?.estimatedDeliveryTime ||
+        DEFAULT_ESTIMATED_DELIVERY_TIME,
+    });
+  }
+
+  for (const def of DEFAULT_DELIVERY_PINCODES) {
+    const clean = normalizePincode(def.pincode);
+    if (!byPin.has(clean)) {
+      const rule = settingsRules.get(clean);
+      byPin.set(clean, {
+        ...def,
+        villageName: rule?.villageName || def.villageName,
+        deliveryCharge: rule?.deliveryCharge ?? def.deliveryCharge,
+        estimatedDeliveryTime:
+          rule?.estimatedDeliveryTime || def.estimatedDeliveryTime,
+        isActive: rule?.isActive ?? def.isActive,
+      });
+    }
+  }
+
+  for (const [clean, rule] of settingsRules.entries()) {
+    if (!byPin.has(clean)) {
+      byPin.set(clean, {
+        id: `settings-${clean}`,
+        pincode: clean,
+        villageName: rule.villageName || 'Local Service Area',
+        district: rule.district || 'Shahdol',
+        deliveryCharge: rule.deliveryCharge,
+        estimatedDeliveryTime:
+          rule.estimatedDeliveryTime || DEFAULT_ESTIMATED_DELIVERY_TIME,
+        isActive: rule.isActive !== false,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      });
+    }
+  }
+
+  return Array.from(byPin.values()).sort((a, b) =>
+    a.pincode.localeCompare(b.pincode),
+  );
+}
+
+export function findServiceablePincode(
+  pinInput: unknown,
+  pincodes: ServicePincode[],
+  settingsDeliveryPincodes?: unknown[],
+): ServicePincode | null {
+  const normalizedPin = normalizePincode(pinInput);
+  if (!/^\d{6}$/.test(normalizedPin)) return null;
+
+  const settingsRules = parseDeliveryPincodeEntries(settingsDeliveryPincodes);
+  const matchedRule = settingsRules.find(
+    (r) => normalizePincode(r.pincode) === normalizedPin,
+  );
+  const preset = DEFAULT_DELIVERY_PINCODES.find(
+    (d) => normalizePincode(d.pincode) === normalizedPin,
+  );
+
+  const exactRecord = pincodes.find(
+    (p) => normalizePincode(p.pincode) === normalizedPin,
+  );
+  if (exactRecord) {
+    if (!exactRecord.isActive) return null;
+    const rawArea = (exactRecord.villageName || '').trim();
+    const resolvedArea =
+      !rawArea || rawArea === 'Pondi Kala & Beohari'
+        ? matchedRule?.villageName || preset?.villageName || 'Local Service Area'
+        : rawArea;
+    return {
+      ...exactRecord,
+      pincode: normalizedPin,
+      villageName: resolvedArea,
+      estimatedDeliveryTime:
+        (exactRecord.estimatedDeliveryTime || '').trim() ||
+        matchedRule?.estimatedDeliveryTime ||
+        preset?.estimatedDeliveryTime ||
+        DEFAULT_ESTIMATED_DELIVERY_TIME,
+    };
+  }
+
+  if (matchedRule) {
+    if (matchedRule.isActive === false) return null;
+    return {
+      id: `merged-${normalizedPin}`,
+      pincode: normalizedPin,
+      villageName:
+        matchedRule.villageName || preset?.villageName || 'Local Service Area',
+      district: matchedRule.district || preset?.district || 'Shahdol',
+      deliveryCharge: matchedRule.deliveryCharge,
+      estimatedDeliveryTime:
+        matchedRule.estimatedDeliveryTime ||
+        preset?.estimatedDeliveryTime ||
+        DEFAULT_ESTIMATED_DELIVERY_TIME,
+      isActive: true,
+      createdAt: new Date().toISOString(),
+    };
+  }
+
+  if (preset) {
+    return { ...preset };
+  }
+
+  return null;
+}
+
+export function formatDeliveryAvailableMessage(pin: ServicePincode): string {
+  const code = normalizePincode(pin.pincode);
+  const rawArea = (pin.villageName || '').trim();
+  const showArea =
+    rawArea && rawArea !== 'Local Service Area' ? ` (${rawArea})` : '';
+  const chargeText =
+    pin.deliveryCharge === 0
+      ? 'FREE Delivery'
+      : `Delivery Charge: ₹${pin.deliveryCharge}`;
+  const timeText =
+    (pin.estimatedDeliveryTime || '').trim() || DEFAULT_ESTIMATED_DELIVERY_TIME;
+  return `Delivery Available at PIN ${code}${showArea} · ${chargeText} · ${timeText}`;
 }
 
 export interface Customer {
@@ -190,6 +638,7 @@ export interface OrderItem {
   quantity: number;
   qrDiscountPercent: number;
   imageUrl: string;
+  selectedColor?: string;
 }
 
 export interface OrderFraudAnalysis {

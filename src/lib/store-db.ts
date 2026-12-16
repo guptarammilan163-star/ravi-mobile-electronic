@@ -2,13 +2,19 @@ import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
   DEFAULT_CATEGORY_TAXONOMY,
+  DEFAULT_DELIVERY_PINCODES,
+  DEFAULT_ESTIMATED_DELIVERY_TIME,
   DEFAULT_LOYALTY_TIERS,
   DEFAULT_REPAIR_BANNER_SETTINGS,
+  mergeDeliveryPincodeCodes,
+  mergeWithDefaultServicePincodes,
+  normalizePincode,
   type CategoryTaxonomy,
   type Customer,
   type OfflineSale,
   type Order,
   type Product,
+  type ProductReview,
   type ServicePincode,
   type StoreSettings,
 } from '../types.ts';
@@ -16,6 +22,7 @@ import {
   mapCustomerRow,
   mapOrderRow,
   mapPincodeRow,
+  mapProductReviewRow,
   mapProductRow,
   mapSettingsRow,
   type AdminLockoutMeta,
@@ -33,6 +40,7 @@ export interface StoreDatabase {
   pincodes: ServicePincode[];
   customers: Customer[];
   orders: Order[];
+  reviews: ProductReview[];
   offlineSales: OfflineSale[];
   adminPinHash: string | null;
   adminLockout: AdminLockoutMeta;
@@ -118,6 +126,11 @@ function buildMetaJson(db: StoreDatabase): StoreSettingsMetaJson {
         ? db.settings.loyaltyTiers
         : structuredClone(DEFAULT_LOYALTY_TIERS),
     categoryTaxonomy: db.categoryTaxonomy,
+    deliveryPincodes: mergeDeliveryPincodeCodes(
+      db.pincodes,
+      db.settings.deliveryPincodes,
+    ),
+    defaultPincodesSeeded: true,
     adminPinHash: db.adminPinHash,
     adminLockout: db.adminLockout,
     offlineSales: db.offlineSales,
@@ -125,8 +138,21 @@ function buildMetaJson(db: StoreDatabase): StoreSettingsMetaJson {
     nextOrderNumber: db.nextOrderNumber,
     customerExtras: customerExtrasMap,
     productExtras: productExtrasMap,
+    productReviews: db.reviews,
     pendingOtps: pendingOtpsMap,
   };
+}
+
+function isMissingReviewsTableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string };
+  const msg = String(e.message || '').toLowerCase();
+  return (
+    e.code === 'PGRST205' ||
+    e.code === '42P01' ||
+    msg.includes('product_reviews') ||
+    msg.includes('does not exist')
+  );
 }
 
 export async function refreshFromSupabase(): Promise<StoreDatabase> {
@@ -135,19 +161,24 @@ export async function refreshFromSupabase(): Promise<StoreDatabase> {
     try {
       const sb = getSupabaseServer();
 
-      const [settingsRes, prodRes, pinRes, custRes, ordRes] = await Promise.all([
-        sb.from('store_settings').select('*').eq('id', 1).maybeSingle(),
-        sb.from('products').select('*').order('created_at', { ascending: false }),
-        sb.from('service_pincodes').select('*').order('pincode', { ascending: true }),
-        sb.from('customers').select('*').order('created_at', { ascending: false }),
-        sb.from('orders').select('*').order('created_at', { ascending: false }),
-      ]);
+      const [settingsRes, prodRes, pinRes, custRes, ordRes, revRes] =
+        await Promise.all([
+          sb.from('store_settings').select('*').eq('id', 1).maybeSingle(),
+          sb.from('products').select('*').order('created_at', { ascending: false }),
+          sb.from('service_pincodes').select('*').order('pincode', { ascending: true }),
+          sb.from('customers').select('*').order('created_at', { ascending: false }),
+          sb.from('orders').select('*').order('created_at', { ascending: false }),
+          sb.from('product_reviews').select('*').order('created_at', { ascending: false }),
+        ]);
 
       if (settingsRes.error) throw settingsRes.error;
       if (prodRes.error) throw prodRes.error;
       if (pinRes.error) throw pinRes.error;
       if (custRes.error) throw custRes.error;
       if (ordRes.error) throw ordRes.error;
+      if (revRes.error && !isMissingReviewsTableError(revRes.error)) {
+        throw revRes.error;
+      }
 
       const { settings, meta } = mapSettingsRow(
         (settingsRes.data as Record<string, unknown> | null) ?? undefined,
@@ -155,6 +186,17 @@ export async function refreshFromSupabase(): Promise<StoreDatabase> {
       customerExtrasMap = { ...(meta.customerExtras ?? {}) };
       productExtrasMap = { ...(meta.productExtras ?? {}) };
       pendingOtpsMap = { ...(meta.pendingOtps ?? {}) };
+
+      const reviewsFromTable =
+        !revRes.error && Array.isArray(revRes.data)
+          ? (revRes.data as Record<string, unknown>[]).map(mapProductReviewRow)
+          : [];
+      const reviews =
+        reviewsFromTable.length > 0
+          ? reviewsFromTable
+          : Array.isArray(meta.productReviews)
+            ? meta.productReviews
+            : [];
 
   let productRows = (prodRes.data ?? []) as Record<string, unknown>[];
 
@@ -194,29 +236,45 @@ export async function refreshFromSupabase(): Promise<StoreDatabase> {
   }
 
   let pincodeRows = (pinRes.data ?? []) as Record<string, unknown>[];
-  if (pincodeRows.length === 0) {
-    const { data: insertedPins, error: pinSeedErr } = await sb
-      .from('service_pincodes')
-      .insert([
-        {
-          id: crypto.randomUUID(),
-          pincode: '484774',
-          area_name: 'Pondi Kala & Beohari',
-          district: 'Shahdol',
-          delivery_charge: 0,
-          is_active: true,
-        },
-      ])
-      .select('*');
-    if (!pinSeedErr && insertedPins) {
-      pincodeRows = insertedPins as Record<string, unknown>[];
+  if (pincodeRows.length === 0 || !meta.defaultPincodesSeeded) {
+    const existingPinSet = new Set(
+      pincodeRows.map((r) => normalizePincode(r.pincode)),
+    );
+    const missingDefaults = DEFAULT_DELIVERY_PINCODES.filter(
+      (def) => !existingPinSet.has(normalizePincode(def.pincode)),
+    );
+    if (missingDefaults.length > 0) {
+      const { data: insertedPins, error: pinSeedErr } = await sb
+        .from('service_pincodes')
+        .insert(
+          missingDefaults.map((def) => ({
+            id: crypto.randomUUID(),
+            pincode: normalizePincode(def.pincode),
+            area_name: def.villageName,
+            district: def.district,
+            delivery_charge: def.deliveryCharge,
+            is_active: def.isActive,
+          })),
+        )
+        .select('*');
+      if (!pinSeedErr && insertedPins) {
+        pincodeRows = [...pincodeRows, ...(insertedPins as Record<string, unknown>[])];
+      }
     }
   }
 
   const products = productRows.map((r) =>
     mapProductRow(r, productExtrasMap[String(r.id)]),
   );
-  const pincodes = pincodeRows.map(mapPincodeRow);
+  const rawPincodes = pincodeRows.map(mapPincodeRow);
+  const pincodes = mergeWithDefaultServicePincodes(
+    rawPincodes,
+    settings.deliveryPincodes,
+  );
+  settings.deliveryPincodes = mergeDeliveryPincodeCodes(
+    pincodes,
+    settings.deliveryPincodes,
+  );
   const customers = ((custRes.data ?? []) as Record<string, unknown>[]).map((r) =>
     mapCustomerRow(r, customerExtrasMap[String(r.id)]),
   );
@@ -243,6 +301,7 @@ export async function refreshFromSupabase(): Promise<StoreDatabase> {
     pincodes,
     customers,
     orders,
+    reviews,
     offlineSales: meta.offlineSales ?? [],
     adminPinHash: meta.adminPinHash ?? null,
     adminLockout: meta.adminLockout ?? { attempts: 0, lockedUntil: 0 },
@@ -254,7 +313,7 @@ export async function refreshFromSupabase(): Promise<StoreDatabase> {
   };
 
       // Ensure store_settings row id=1 has structured repairing_items hydrated if needed
-      if (!settingsRes.data || !meta.repairBanner) {
+      if (!settingsRes.data || !meta.repairBanner || !meta.defaultPincodesSeeded) {
         await saveSettingsToSupabase(cachedDb);
       }
 
@@ -310,6 +369,8 @@ export async function insertProductToSupabase(
   productExtrasMap[id] = {
     attributes: finalProduct.attributes,
     featuredPriority: finalProduct.featuredPriority,
+    images: finalProduct.images,
+    colors: finalProduct.colors,
   };
 
   const { data, error } = await sb
@@ -350,6 +411,8 @@ export async function updateProductInSupabase(
   productExtrasMap[product.id] = {
     attributes: product.attributes,
     featuredPriority: product.featuredPriority,
+    images: product.images,
+    colors: product.colors,
   };
 
   const { data, error } = await sb
@@ -393,18 +456,69 @@ export async function deleteProductFromSupabase(
   await saveSettingsToSupabase(db);
 }
 
+export async function insertProductReviewToSupabase(
+  reviewInput: Omit<ProductReview, 'id' | 'createdAt'>,
+  db: StoreDatabase,
+): Promise<ProductReview> {
+  const sb = getSupabaseServer();
+  const id = crypto.randomUUID();
+  const createdAt = new Date().toISOString();
+  const fullReview: ProductReview = {
+    ...reviewInput,
+    id,
+    createdAt,
+  };
+
+  const { data, error } = await sb
+    .from('product_reviews')
+    .insert({
+      id,
+      product_id: fullReview.productId,
+      customer_id: fullReview.customerId ?? null,
+      customer_name: fullReview.customerName,
+      customer_mobile: fullReview.customerMobile ?? null,
+      rating: fullReview.rating,
+      comment: fullReview.comment,
+      photos: fullReview.photos ?? [],
+      verified_buyer: Boolean(fullReview.verifiedBuyer),
+      created_at: createdAt,
+    })
+    .select('*')
+    .single();
+
+  if (!error && data) {
+    const saved = mapProductReviewRow(data as Record<string, unknown>);
+    db.reviews = [saved, ...db.reviews.filter((r) => r.id !== saved.id)];
+    cachedDb = db;
+    return saved;
+  }
+
+  if (error && !isMissingReviewsTableError(error)) {
+    throw error;
+  }
+
+  // Automatic fallback inside Supabase store_settings JSONB when product_reviews table is absent
+  db.reviews = [fullReview, ...db.reviews];
+  await saveSettingsToSupabase(db);
+  return fullReview;
+}
+
 export async function insertPincodeToSupabase(
   pin: Omit<ServicePincode, 'id'>,
   db: StoreDatabase,
 ): Promise<ServicePincode> {
   const sb = getSupabaseServer();
   const id = crypto.randomUUID();
+  const normalizedPin = normalizePincode(pin.pincode);
+  const resolvedArea = (pin.villageName || '').trim() || 'Local Service Area';
+  const resolvedTime =
+    (pin.estimatedDeliveryTime || '').trim() || DEFAULT_ESTIMATED_DELIVERY_TIME;
   const { data, error } = await sb
     .from('service_pincodes')
     .insert({
       id,
-      pincode: pin.pincode,
-      area_name: pin.villageName,
+      pincode: normalizedPin,
+      area_name: resolvedArea,
       district: pin.district,
       delivery_charge: pin.deliveryCharge,
       is_active: pin.isActive,
@@ -413,8 +527,19 @@ export async function insertPincodeToSupabase(
     .single();
   if (error) throw error;
 
-  const saved = mapPincodeRow(data as Record<string, unknown>);
-  db.pincodes.push(saved);
+  const saved: ServicePincode = {
+    ...mapPincodeRow(data as Record<string, unknown>),
+    estimatedDeliveryTime: resolvedTime,
+  };
+  db.pincodes = [
+    ...db.pincodes.filter((p) => normalizePincode(p.pincode) !== saved.pincode),
+    saved,
+  ].sort((a, b) => a.pincode.localeCompare(b.pincode));
+  db.settings.deliveryPincodes = mergeDeliveryPincodeCodes(
+    db.pincodes,
+    db.settings.deliveryPincodes,
+  );
+  await saveSettingsToSupabase(db);
   cachedDb = db;
   return saved;
 }
@@ -424,22 +549,65 @@ export async function updatePincodeInSupabase(
   db: StoreDatabase,
 ): Promise<ServicePincode> {
   const sb = getSupabaseServer();
-  const { data, error } = await sb
-    .from('service_pincodes')
-    .update({
-      pincode: pin.pincode,
-      area_name: pin.villageName,
-      district: pin.district,
-      delivery_charge: pin.deliveryCharge,
-      is_active: pin.isActive,
-    })
-    .eq('id', pin.id)
-    .select('*')
-    .single();
-  if (error) throw error;
+  const normalizedPin = normalizePincode(pin.pincode);
+  const resolvedArea = (pin.villageName || '').trim() || 'Local Service Area';
+  const resolvedTime =
+    (pin.estimatedDeliveryTime || '').trim() || DEFAULT_ESTIMATED_DELIVERY_TIME;
 
-  const updated = mapPincodeRow(data as Record<string, unknown>);
-  db.pincodes = db.pincodes.map((p) => (p.id === updated.id ? updated : p));
+  const isUuid =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      pin.id,
+    );
+
+  let rowData: Record<string, unknown> | null = null;
+  if (isUuid) {
+    const { data, error } = await sb
+      .from('service_pincodes')
+      .update({
+        pincode: normalizedPin,
+        area_name: resolvedArea,
+        district: pin.district,
+        delivery_charge: pin.deliveryCharge,
+        is_active: pin.isActive,
+      })
+      .eq('id', pin.id)
+      .select('*')
+      .maybeSingle();
+    if (error) throw error;
+    rowData = (data as Record<string, unknown> | null) ?? null;
+  }
+
+  if (!rowData) {
+    const { data, error } = await sb
+      .from('service_pincodes')
+      .insert({
+        id: crypto.randomUUID(),
+        pincode: normalizedPin,
+        area_name: resolvedArea,
+        district: pin.district,
+        delivery_charge: pin.deliveryCharge,
+        is_active: pin.isActive,
+      })
+      .select('*')
+      .single();
+    if (error) throw error;
+    rowData = data as Record<string, unknown>;
+  }
+
+  const updated: ServicePincode = {
+    ...mapPincodeRow(rowData),
+    estimatedDeliveryTime: resolvedTime,
+  };
+  db.pincodes = db.pincodes.map((p) =>
+    p.id === pin.id || normalizePincode(p.pincode) === updated.pincode
+      ? updated
+      : p,
+  );
+  db.settings.deliveryPincodes = mergeDeliveryPincodeCodes(
+    db.pincodes,
+    db.settings.deliveryPincodes,
+  );
+  await saveSettingsToSupabase(db);
   cachedDb = db;
   return updated;
 }
@@ -449,10 +617,39 @@ export async function deletePincodeFromSupabase(
   db: StoreDatabase,
 ): Promise<void> {
   const sb = getSupabaseServer();
-  const { error } = await sb.from('service_pincodes').delete().eq('id', id);
-  if (error) throw error;
+  const target = db.pincodes.find((p) => p.id === id);
+  const isUuid =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+  if (isUuid) {
+    const { error } = await sb.from('service_pincodes').delete().eq('id', id);
+    if (error) throw error;
+  }
   db.pincodes = db.pincodes.filter((p) => p.id !== id);
+  if (target) {
+    const removedCode = normalizePincode(target.pincode);
+    db.settings.deliveryPincodes = parseAndFilterRemoved(
+      db.settings.deliveryPincodes,
+      removedCode,
+    );
+  }
+  db.settings.deliveryPincodes = mergeDeliveryPincodeCodes(
+    db.pincodes,
+    db.settings.deliveryPincodes,
+  );
+  await saveSettingsToSupabase(db);
   cachedDb = db;
+}
+
+function parseAndFilterRemoved(
+  entries: StoreSettings['deliveryPincodes'],
+  removedCode: string,
+) {
+  return (entries ?? []).filter((entry) => {
+    if (typeof entry === 'string' || typeof entry === 'number') {
+      return normalizePincode(entry) !== removedCode;
+    }
+    return normalizePincode(entry?.pincode) !== removedCode;
+  });
 }
 
 export function getCustomerPasswordHash(customerId: string): string | undefined {
@@ -663,4 +860,16 @@ export async function updateOrderInSupabase(
   db.orders = db.orders.map((o) => (o.id === updated.id ? updated : o));
   cachedDb = db;
   return updated;
+}
+
+export async function deleteOrderFromSupabase(
+  id: string,
+  db: StoreDatabase,
+): Promise<void> {
+  const sb = getSupabaseServer();
+  const { error } = await sb.from('orders').delete().eq('id', id);
+  if (error) throw error;
+
+  db.orders = db.orders.filter((o) => o.id !== id);
+  cachedDb = db;
 }

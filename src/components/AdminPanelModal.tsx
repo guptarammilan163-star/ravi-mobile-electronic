@@ -9,6 +9,7 @@ import {
   CalendarClock,
   Camera,
   CheckCircle2,
+  Clock,
   CreditCard,
   Eye,
   EyeOff,
@@ -43,9 +44,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_ESTIMATED_DELIVERY_TIME,
   DEFAULT_LOYALTY_TIERS,
   ORDER_STATUS_STEPS,
   getCategoryAttributeFields,
+  getProductColors,
+  getProductImages,
+  normalizePincode,
   type CategoryTaxonomy,
   type Customer,
   type LoyaltyTierConfig,
@@ -56,6 +61,7 @@ import {
   type ServicePincode,
   type StoreSettings,
 } from '../types.ts';
+import { compressImageFiles } from '../lib/image-compress.ts';
 import { syncPwaAppIcons } from '../lib/pwa-icon-sync.ts';
 import { AdminRepairControlCard } from './AdminRepairControlCard.tsx';
 import { InvoiceModal } from './InvoiceModal.tsx';
@@ -164,6 +170,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [showResetPassword, setShowResetPassword] = useState(false);
   const [resettingPassword, setResettingPassword] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState<{
+    heading?: string;
+    confirmLabel?: string;
     title: string;
     detail: string;
     onConfirm: () => Promise<void>;
@@ -175,6 +183,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     'all',
   );
   const [scanningOrderId, setScanningOrderId] = useState<string | null>(null);
+  const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(null);
+  const [orderActionMsg, setOrderActionMsg] = useState('');
   const [invoiceOrder, setInvoiceOrder] = useState<Order | null>(null);
   const [invoiceEditMode, setInvoiceEditMode] = useState(false);
   const [invoiceAutoPrint, setInvoiceAutoPrint] = useState(false);
@@ -184,6 +194,20 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     'Shahdol',
   );
   const [newDeliveryCharge, setNewDeliveryCharge] = useState('0');
+  const [newEstimatedTime, setNewEstimatedTime] = useState(
+    DEFAULT_ESTIMATED_DELIVERY_TIME,
+  );
+  const [editingPinId, setEditingPinId] = useState<string | null>(null);
+  const [editPinCode, setEditPinCode] = useState('');
+  const [editVillage, setEditVillage] = useState('');
+  const [editDistrict, setEditDistrict] = useState<'Shahdol' | 'Umaria'>(
+    'Shahdol',
+  );
+  const [editDeliveryCharge, setEditDeliveryCharge] = useState('0');
+  const [editEstimatedTime, setEditEstimatedTime] = useState(
+    DEFAULT_ESTIMATED_DELIVERY_TIME,
+  );
+  const [savingPinEdit, setSavingPinEdit] = useState(false);
   const [pinMsg, setPinMsg] = useState('');
 
   // --- TAB 4: Category & Campaign ---
@@ -216,7 +240,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
 
   // --- TAB 5: Add / Edit Product with AI ---
   const [editingProductId, setEditingProductId] = useState<string | null>(null);
-  const [imagePreview, setImagePreview] = useState('');
+  const [productImages, setProductImages] = useState<string[]>([]);
+  const [compressingPhotos, setCompressingPhotos] = useState(false);
+  const [productColors, setProductColors] = useState<string[]>([]);
+  const [colorDraftInput, setColorDraftInput] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState<MainCategory>('Mobiles');
@@ -687,28 +714,81 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   };
 
   // --- AI Product Actions ---
-  const handlePhotoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setImagePreview(reader.result);
-        setProductMsg('');
+  const handlePhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    const remainingSlots = Math.max(0, 5 - productImages.length);
+    if (remainingSlots === 0) {
+      setProductMsg('Maximum 5 photos allowed per product. Remove one to add another.');
+      e.target.value = '';
+      return;
+    }
+
+    setCompressingPhotos(true);
+    setProductMsg('');
+    try {
+      const compressed = await compressImageFiles(files, remainingSlots, {
+        maxDimension: 1000,
+        quality: 0.8,
+        maxBytes: 420_000,
+      });
+      if (compressed.length > 0) {
+        setProductImages((prev) => [...prev, ...compressed].slice(0, 5));
+        if (files.length > remainingSlots) {
+          setProductMsg(`Added ${compressed.length} optimized photo(s) (max 5 total).`);
+        }
       }
-    };
-    reader.readAsDataURL(file);
+    } catch (err) {
+      setProductMsg(
+        err instanceof Error
+          ? err.message
+          : 'Could not process one or more photos. Please choose JPEG, PNG, or WebP.',
+      );
+    } finally {
+      setCompressingPhotos(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleToggleProductColor = (colorName: string) => {
+    const clean = colorName.trim();
+    if (!clean) return;
+    setProductColors((prev) => {
+      const exists = prev.some((c) => c.toLowerCase() === clean.toLowerCase());
+      return exists
+        ? prev.filter((c) => c.toLowerCase() !== clean.toLowerCase())
+        : [...prev, clean];
+    });
+  };
+
+  const handleAddColorFromInput = () => {
+    const parts = colorDraftInput
+      .split(',')
+      .map((c) => c.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    setProductColors((prev) => {
+      const next = [...prev];
+      for (const part of parts) {
+        if (!next.some((c) => c.toLowerCase() === part.toLowerCase())) {
+          next.push(part);
+        }
+      }
+      return next;
+    });
+    setColorDraftInput('');
   };
 
   const handleAiAnalyze = async () => {
-    if (!imagePreview) return;
+    const primaryPhoto = productImages[0];
+    if (!primaryPhoto) return;
     setAnalyzing(true);
     setProductMsg('');
     try {
       const res = await fetch('/api/admin/analyze-product', {
         method: 'POST',
         headers: authHeaders(),
-        body: JSON.stringify({ imageDataUrl: imagePreview }),
+        body: JSON.stringify({ imageDataUrl: primaryPhoto }),
       });
       const data = await res.json();
       if (data.unavailable || !res.ok || !data.suggestion) {
@@ -726,6 +806,15 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       setDescription(s.description || '');
       setSpecsText(Array.isArray(s.specs) ? s.specs.join('\n') : '');
       setAttributes(s.attributes || {});
+      if (s.attributes?.color && typeof s.attributes.color === 'string') {
+        const parsedColors = s.attributes.color
+          .split(/[,/|]+/)
+          .map((c: string) => c.trim())
+          .filter(Boolean);
+        if (parsedColors.length > 0) {
+          setProductColors(parsedColors);
+        }
+      }
       setMrp(String(s.mrp || ''));
       setPrice(String(s.price || ''));
       setQrDiscountPercent(String(s.qrDiscountPercent || 10));
@@ -747,13 +836,15 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     setDescription('');
     setSpecsText('');
     setAttributes({});
+    setProductColors([]);
+    setColorDraftInput('');
     setMrp('');
     setPrice('');
     setQrDiscountPercent('10');
     setInStock(true);
     setIsFeatured(true);
     setFeaturedPriority('1');
-    setImagePreview('');
+    setProductImages([]);
   };
 
   const handleStartEditProduct = (prod: Product) => {
@@ -764,13 +855,18 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     setDescription(prod.description || '');
     setSpecsText(Array.isArray(prod.specs) ? prod.specs.join('\n') : '');
     setAttributes(prod.attributes || {});
+    setProductColors(getProductColors(prod));
+    setColorDraftInput('');
     setMrp(String(prod.mrp));
     setPrice(String(prod.price));
     setQrDiscountPercent(String(prod.qrDiscountPercent || 10));
     setInStock(prod.inStock !== false);
     setIsFeatured(Boolean(prod.isFeatured));
     setFeaturedPriority(String(prod.featuredPriority ?? 10));
-    setImagePreview(prod.imageUrl || '');
+    const existingImages = getProductImages(prod).filter(
+      (u) => u && u !== 'svg:generic',
+    );
+    setProductImages(existingImages);
     setProductMsg(`Editing "${prod.title}" — changes save directly to Supabase.`);
     setActiveTab('ai-product');
   };
@@ -780,6 +876,18 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     setSavingProduct(true);
     setProductMsg('');
     try {
+      const pendingColors = colorDraftInput
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean);
+      const mergedColors = [...productColors];
+      for (const c of pendingColors) {
+        if (!mergedColors.some((x) => x.toLowerCase() === c.toLowerCase())) {
+          mergedColors.push(c);
+        }
+      }
+
+      const finalImages = productImages.slice(0, 5);
       const payload = {
         title,
         category,
@@ -790,13 +898,15 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           .map((s) => s.trim())
           .filter(Boolean),
         attributes,
+        colors: mergedColors,
         mrp: Number(mrp),
         price: Number(price),
         qrDiscountPercent: Number(qrDiscountPercent),
         inStock,
         isFeatured,
         featuredPriority: Number(featuredPriority) || 10,
-        imageUrl: imagePreview || 'svg:generic',
+        images: finalImages.length > 0 ? finalImages : ['svg:generic'],
+        imageUrl: finalImages[0] || 'svg:generic',
       };
       const isEdit = Boolean(editingProductId);
       const res = await fetch(
@@ -1021,12 +1131,63 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     orderId: string,
     status: OrderStatus,
   ) => {
-    await fetch(`/api/admin/orders/${orderId}/status`, {
+    setOrderActionMsg('');
+    const res = await fetch(`/api/admin/orders/${orderId}/status`, {
       method: 'PATCH',
       headers: authHeaders(),
       body: JSON.stringify({ status }),
     });
+    const data = await res.json();
+    if (!res.ok) {
+      setOrderActionMsg(data.error || 'Could not update order status.');
+      return;
+    }
     await onRefreshData();
+  };
+
+  const handleCancelOrder = async (ord: Order) => {
+    setOrderActionMsg('');
+    setCancellingOrderId(ord.id);
+    try {
+      const res = await fetch(`/api/admin/orders/${ord.id}/status`, {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify({ status: 'Cancelled' }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setOrderActionMsg(data.error || 'Could not cancel order.');
+        return;
+      }
+      await onRefreshData();
+      setOrderActionMsg(`Order ${ord.orderNumber} cancelled.`);
+    } finally {
+      setCancellingOrderId(null);
+    }
+  };
+
+  const handleRequestDeleteOrder = (ord: Order) => {
+    setOrderActionMsg('');
+    setConfirmDialog({
+      heading: 'Are you sure you want to permanently delete this order?',
+      confirmLabel: 'Yes, Delete Order',
+      title: `${ord.orderNumber} · ${ord.customerName} (₹${ord.totalAmount.toLocaleString('en-IN')})`,
+      detail:
+        'This order record will be permanently removed from Supabase and both Admin & Customer history.',
+      onConfirm: async () => {
+        const res = await fetch(`/api/admin/orders/${ord.id}`, {
+          method: 'DELETE',
+          headers: authHeaders(),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setOrderActionMsg(data.error || 'Could not delete order.');
+          return;
+        }
+        await onRefreshData();
+        setOrderActionMsg(`Order ${ord.orderNumber} permanently deleted.`);
+      },
+    });
   };
 
   const handleAiFraudScan = async (orderId: string) => {
@@ -1045,14 +1206,17 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const handleAddPincode = async (e: React.FormEvent) => {
     e.preventDefault();
     setPinMsg('');
+    const normalizedPin = normalizePincode(newPin);
     const res = await fetch('/api/admin/pincodes', {
       method: 'POST',
       headers: authHeaders(),
       body: JSON.stringify({
-        pincode: newPin,
-        villageName: newVillage,
+        pincode: normalizedPin,
+        villageName: newVillage.trim() || 'Local Service Area',
         district: newDistrict,
-        deliveryCharge: Number(newDeliveryCharge) || 0,
+        deliveryCharge: Math.max(0, Math.round(Number(newDeliveryCharge) || 0)),
+        estimatedDeliveryTime:
+          newEstimatedTime.trim() || DEFAULT_ESTIMATED_DELIVERY_TIME,
         isActive: true,
       }),
     });
@@ -1064,8 +1228,61 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     setNewPin('');
     setNewVillage('');
     setNewDeliveryCharge('0');
-    setPinMsg(`Pincode ${data.pincode.pincode} added.`);
+    setNewEstimatedTime(DEFAULT_ESTIMATED_DELIVERY_TIME);
+    setPinMsg(`Pincode ${data.pincode.pincode} saved.`);
     await onRefreshData();
+  };
+
+  const startEditPincode = (pinObj: ServicePincode) => {
+    setEditingPinId(pinObj.id);
+    setEditPinCode(normalizePincode(pinObj.pincode));
+    setEditVillage(
+      pinObj.villageName === 'Local Service Area' ? '' : pinObj.villageName,
+    );
+    setEditDistrict(pinObj.district === 'Umaria' ? 'Umaria' : 'Shahdol');
+    setEditDeliveryCharge(String(pinObj.deliveryCharge ?? 0));
+    setEditEstimatedTime(
+      pinObj.estimatedDeliveryTime || DEFAULT_ESTIMATED_DELIVERY_TIME,
+    );
+    setPinMsg('');
+  };
+
+  const handleSaveEditPincode = async (pinObj: ServicePincode) => {
+    setPinMsg('');
+    const cleanPin = normalizePincode(editPinCode);
+    if (!/^\d{6}$/.test(cleanPin)) {
+      setPinMsg('Please enter a valid 6-digit PIN code.');
+      return;
+    }
+    setSavingPinEdit(true);
+    try {
+      const res = await fetch(`/api/admin/pincodes/${pinObj.id}`, {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          pincode: cleanPin,
+          villageName: editVillage.trim() || 'Local Service Area',
+          district: editDistrict,
+          deliveryCharge: Math.max(
+            0,
+            Math.round(Number(editDeliveryCharge) || 0),
+          ),
+          estimatedDeliveryTime:
+            editEstimatedTime.trim() || DEFAULT_ESTIMATED_DELIVERY_TIME,
+          isActive: pinObj.isActive,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setPinMsg(data.error || 'Could not update pincode.');
+        return;
+      }
+      setEditingPinId(null);
+      setPinMsg(`Updated PIN ${data.pincode.pincode} settings.`);
+      await onRefreshData();
+    } finally {
+      setSavingPinEdit(false);
+    }
   };
 
   const handleTogglePincode = async (pinObj: ServicePincode) => {
@@ -1083,6 +1300,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       headers: authHeaders(),
     });
     if (res.ok) {
+      if (editingPinId === pinObj.id) setEditingPinId(null);
       setPinMsg(`Deleted pincode ${pinObj.pincode}.`);
       await onRefreshData();
     }
@@ -2232,6 +2450,12 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       </div>
                     </div>
 
+                    {orderActionMsg && (
+                      <div className="px-4 py-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs font-semibold text-blue-700 dark:text-blue-300">
+                        {orderActionMsg}
+                      </div>
+                    )}
+
                     {displayedOrders.length === 0 ? (
                       <div className="p-8 text-center rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm text-slate-500">
                         No matching orders found.
@@ -2241,6 +2465,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                         const fraud = ord.fraudAnalysis;
                         const isHighRisk =
                           fraud?.riskLevel === 'High Risk Alert';
+                        const isCancelled = ord.status === 'Cancelled';
 
                         return (
                           <div
@@ -2248,7 +2473,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                             className={`p-4 sm:p-5 rounded-2xl border space-y-3 ${
                               isHighRisk
                                 ? 'bg-rose-50/70 dark:bg-rose-950/20 border-rose-300 dark:border-rose-900'
-                                : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                                : isCancelled
+                                  ? 'bg-amber-50/50 dark:bg-amber-950/10 border-amber-300/80 dark:border-amber-900/60'
+                                  : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800'
                             }`}
                           >
                             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -2261,7 +2488,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                                   <span
                                     className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 ${
                                       isHighRisk
-                                        ? 'bg-rose-600 text-white'
+                                        ? 'bg-rose-600 text-white shadow-xs'
                                         : 'bg-emerald-600 text-white'
                                     }`}
                                   >
@@ -2271,10 +2498,31 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                                       <ShieldCheck className="w-3 h-3" />
                                     )}
                                     <span>
-                                      {fraud?.riskLevel || 'Safe'} (Risk{' '}
-                                      {fraud?.score ?? 0}%)
+                                      {isHighRisk
+                                        ? `High Risk Alert (Risk ${fraud?.score ?? 0}%)`
+                                        : `${fraud?.riskLevel || 'Safe'} (Risk ${fraud?.score ?? 0}%)`}
                                     </span>
                                   </span>
+
+                                  {isCancelled && (
+                                    <span className="px-2.5 py-0.5 rounded-lg bg-amber-500 text-slate-950 text-[11px] font-bold inline-flex items-center gap-1">
+                                      <Ban className="w-3 h-3" />
+                                      <span>Cancelled</span>
+                                    </span>
+                                  )}
+
+                                  {isHighRisk && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleRequestDeleteOrder(ord)
+                                      }
+                                      className="px-2.5 py-0.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-xs"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      <span>Delete High Risk Order</span>
+                                    </button>
+                                  )}
                                 </div>
 
                                 <div className="text-sm font-bold text-slate-900 dark:text-white">
@@ -2284,6 +2532,18 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                                   {ord.address} · {ord.villageName} (
                                   {ord.pincode})
                                 </div>
+                                {ord.items.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-1 text-[11px] text-slate-700 dark:text-slate-300">
+                                    {ord.items.map((item, idx) => (
+                                      <span key={`${item.productId}-${idx}`}>
+                                        {item.title} × {item.quantity}
+                                        {item.selectedColor
+                                          ? ` (${item.selectedColor})`
+                                          : ''}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
                               </div>
 
                               <div className="text-right tabular-nums space-y-1">
@@ -2354,23 +2614,59 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                               </div>
                             )}
 
-                            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
-                              {ORDER_STATUS_STEPS.map((st) => (
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {ORDER_STATUS_STEPS.map((st) => (
+                                  <button
+                                    key={st}
+                                    type="button"
+                                    onClick={() =>
+                                      void handleUpdateOrderStatus(ord.id, st)
+                                    }
+                                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                                      ord.status === st
+                                        ? 'bg-blue-700 text-white'
+                                        : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                                    }`}
+                                  >
+                                    {st}
+                                  </button>
+                                ))}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <button
-                                  key={st}
                                   type="button"
-                                  onClick={() =>
-                                    void handleUpdateOrderStatus(ord.id, st)
+                                  disabled={
+                                    isCancelled ||
+                                    cancellingOrderId === ord.id
                                   }
-                                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                                    ord.status === st
-                                      ? 'bg-blue-700 text-white'
-                                      : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                                  onClick={() => void handleCancelOrder(ord)}
+                                  className={`px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1 transition-colors ${
+                                    isCancelled
+                                      ? 'bg-amber-200 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 cursor-not-allowed'
+                                      : 'bg-amber-500 hover:bg-amber-600 text-slate-950'
                                   }`}
                                 >
-                                  {st}
+                                  <Ban className="w-3.5 h-3.5" />
+                                  <span>
+                                    {cancellingOrderId === ord.id
+                                      ? 'Cancelling...'
+                                      : isCancelled
+                                        ? 'Cancelled'
+                                        : 'Cancel Order'}
+                                  </span>
                                 </button>
-                              ))}
+                                <button
+                                  type="button"
+                                  aria-label={`Delete order ${ord.orderNumber}`}
+                                  onClick={() => handleRequestDeleteOrder(ord)}
+                                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1 transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>Delete Order</span>
+                                </button>
+                              </div>
                             </div>
                           </div>
                         );
@@ -2386,26 +2682,31 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     >
                       <h3 className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
                         <MapPin className="w-4 h-4 text-rose-600" />
-                        <span>Single-by-Single Pincode Manager</span>
+                        <span>Delivery PIN Code, Charge &amp; Time Manager</span>
                       </h3>
-                      <div className="grid sm:grid-cols-4 gap-3">
+                      <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3">
                         <input
                           type="text"
+                          inputMode="numeric"
                           maxLength={6}
                           required
                           value={newPin}
                           onChange={(e) =>
-                            setNewPin(e.target.value.replace(/\D/g, ''))
+                            setNewPin(
+                              normalizePincode(e.target.value).replace(
+                                /\D/g,
+                                '',
+                              ),
+                            )
                           }
-                          placeholder="6-Digit Pincode"
+                          placeholder="6-Digit PIN (e.g. 484774)"
                           className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono text-slate-900 dark:text-white"
                         />
                         <input
                           type="text"
-                          required
                           value={newVillage}
                           onChange={(e) => setNewVillage(e.target.value)}
-                          placeholder="Village / Area Name"
+                          placeholder="Area Name (Optional)"
                           className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white"
                         />
                         <select
@@ -2425,10 +2726,25 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           min={0}
                           value={newDeliveryCharge}
                           onChange={(e) => setNewDeliveryCharge(e.target.value)}
-                          placeholder="Delivery ₹"
+                          placeholder="Delivery Charge ₹ (0 = Free)"
                           className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono text-slate-900 dark:text-white"
                         />
+                        <input
+                          type="text"
+                          list="rme-delivery-time-presets"
+                          value={newEstimatedTime}
+                          onChange={(e) => setNewEstimatedTime(e.target.value)}
+                          placeholder="Est. Delivery Time (e.g. 1-2 Days)"
+                          className="h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white"
+                        />
                       </div>
+                      <datalist id="rme-delivery-time-presets">
+                        <option value="Same Day / 2-4 Hours" />
+                        <option value="Same Day Delivery" />
+                        <option value="Within 24 Hours" />
+                        <option value="1-2 Days" />
+                        <option value="2-3 Days" />
+                      </datalist>
                       {pinMsg && (
                         <p className="text-xs font-semibold text-blue-700 dark:text-blue-400">
                           {pinMsg}
@@ -2444,45 +2760,151 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     </form>
 
                     <div className="grid sm:grid-cols-2 gap-2.5">
-                      {pincodes.map((p) => (
-                        <div
-                          key={p.id}
-                          className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
-                        >
-                          <div>
-                            <div className="text-sm font-bold text-slate-900 dark:text-white font-mono">
-                              {p.pincode} · {p.villageName}
-                            </div>
-                            <div className="text-xs text-slate-500 dark:text-slate-400">
-                              Dist. {p.district} ·{' '}
-                              {p.deliveryCharge === 0
-                                ? 'Free Delivery'
-                                : `₹${p.deliveryCharge} Delivery`}
-                            </div>
+                      {pincodes.map((p) => {
+                        const isEditing = editingPinId === p.id;
+                        return (
+                          <div
+                            key={p.id}
+                            className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3"
+                          >
+                            {isEditing ? (
+                              <div className="space-y-2.5">
+                                <div className="grid grid-cols-2 gap-2">
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    maxLength={6}
+                                    value={editPinCode}
+                                    onChange={(e) =>
+                                      setEditPinCode(
+                                        normalizePincode(
+                                          e.target.value,
+                                        ).replace(/\D/g, ''),
+                                      )
+                                    }
+                                    placeholder="6-Digit PIN"
+                                    className="h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
+                                  />
+                                  <input
+                                    type="text"
+                                    value={editVillage}
+                                    onChange={(e) =>
+                                      setEditVillage(e.target.value)
+                                    }
+                                    placeholder="Area Name (Optional)"
+                                    className="h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                                  />
+                                  <select
+                                    value={editDistrict}
+                                    onChange={(e) =>
+                                      setEditDistrict(
+                                        e.target.value as 'Shahdol' | 'Umaria',
+                                      )
+                                    }
+                                    className="h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                                  >
+                                    <option value="Shahdol">Shahdol</option>
+                                    <option value="Umaria">Umaria</option>
+                                  </select>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={editDeliveryCharge}
+                                    onChange={(e) =>
+                                      setEditDeliveryCharge(e.target.value)
+                                    }
+                                    placeholder="Charge ₹ (0 = Free)"
+                                    className="h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
+                                  />
+                                </div>
+                                <input
+                                  type="text"
+                                  list="rme-delivery-time-presets"
+                                  value={editEstimatedTime}
+                                  onChange={(e) =>
+                                    setEditEstimatedTime(e.target.value)
+                                  }
+                                  placeholder="Estimated Delivery Time (e.g. Same Day / 2-4 Hours)"
+                                  className="w-full h-9 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                                />
+                                <div className="flex items-center justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingPinId(null)}
+                                    className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={savingPinEdit}
+                                    onClick={() => void handleSaveEditPincode(p)}
+                                    className="px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-semibold"
+                                  >
+                                    {savingPinEdit ? 'Saving...' : 'Save Changes'}
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex items-center justify-between gap-3">
+                                <div className="min-w-0">
+                                  <div className="text-sm font-bold text-slate-900 dark:text-white font-mono truncate">
+                                    {p.pincode}
+                                    {p.villageName &&
+                                    p.villageName !== 'Local Service Area'
+                                      ? ` · ${p.villageName}`
+                                      : ''}
+                                  </div>
+                                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                                    Dist. {p.district} ·{' '}
+                                    <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                      {p.deliveryCharge === 0
+                                        ? 'FREE Delivery'
+                                        : `₹${p.deliveryCharge} Delivery`}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-blue-700 dark:text-blue-400 font-medium flex items-center gap-1 mt-0.5">
+                                    <Clock className="w-3 h-3 shrink-0" />
+                                    <span>
+                                      {p.estimatedDeliveryTime ||
+                                        DEFAULT_ESTIMATED_DELIVERY_TIME}
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => startEditPincode(p)}
+                                    aria-label={`Edit pincode ${p.pincode}`}
+                                    className="p-2 rounded-xl text-slate-500 hover:text-blue-700 hover:bg-blue-50 dark:hover:bg-blue-950/30"
+                                  >
+                                    <Pencil className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleTogglePincode(p)}
+                                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold ${
+                                      p.isActive
+                                        ? 'bg-emerald-600 text-white'
+                                        : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                                    }`}
+                                  >
+                                    {p.isActive ? 'Active' : 'Inactive'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeletePincode(p)}
+                                    aria-label={`Delete pincode ${p.pincode}`}
+                                    className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => void handleTogglePincode(p)}
-                              className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold ${
-                                p.isActive
-                                  ? 'bg-emerald-600 text-white'
-                                  : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-                              }`}
-                            >
-                              {p.isActive ? 'Active' : 'Inactive'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeletePincode(p)}
-                              aria-label={`Delete pincode ${p.pincode}`}
-                              className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
@@ -2967,20 +3389,26 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       </p>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <label className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5">
                         <Upload className="w-3.5 h-3.5" />
-                        <span>Choose Photo</span>
+                        <span>
+                          {compressingPhotos
+                            ? 'Optimizing Photos...'
+                            : `Upload Photos (${productImages.length}/5)`}
+                        </span>
                         <input
                           type="file"
-                          accept="image/png,image/jpeg,image/webp"
-                          onChange={handlePhotoSelect}
+                          accept="image/*"
+                          multiple
+                          disabled={compressingPhotos || productImages.length >= 5}
+                          onChange={(e) => void handlePhotoSelect(e)}
                           className="hidden"
                         />
                       </label>
                       <button
                         type="button"
-                        disabled={!imagePreview || analyzing}
+                        disabled={productImages.length === 0 || analyzing}
                         onClick={handleAiAnalyze}
                         className="min-h-[40px] px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
                       >
@@ -2992,20 +3420,61 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     </div>
                   </div>
 
-                  {imagePreview && (
-                    <div className="flex items-center gap-4">
-                      <img
-                        src={imagePreview}
-                        alt="Product preview"
-                        className="w-24 h-24 rounded-2xl object-cover border border-slate-200 dark:border-slate-700"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setImagePreview('')}
-                        className="text-xs text-rose-600 font-semibold"
-                      >
-                        Remove Photo
-                      </button>
+                  {productImages.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                        Uploaded Photos ({productImages.length}/5) · Auto-resized
+                        &amp; compressed for fast loading
+                      </div>
+                      <div className="grid grid-cols-3 sm:grid-cols-5 gap-2.5">
+                        {productImages.map((imgSrc, idx) => (
+                          <div
+                            key={`${idx}-${imgSrc.slice(0, 28)}`}
+                            className="relative rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 p-1.5 space-y-1.5"
+                          >
+                            <div className="aspect-square w-full rounded-xl bg-slate-50 dark:bg-slate-900 overflow-hidden flex items-center justify-center">
+                              <img
+                                src={imgSrc}
+                                alt={`Product angle ${idx + 1}`}
+                                className="w-full h-full object-contain"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between gap-1 px-0.5">
+                              {idx === 0 ? (
+                                <span className="text-[10px] font-bold text-blue-700 dark:text-blue-400">
+                                  Cover
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setProductImages((prev) => {
+                                      const next = [...prev];
+                                      const [picked] = next.splice(idx, 1);
+                                      return [picked, ...next];
+                                    })
+                                  }
+                                  className="text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:text-blue-600"
+                                >
+                                  Set Cover
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setProductImages((prev) =>
+                                    prev.filter((_, i) => i !== idx),
+                                  )
+                                }
+                                aria-label={`Remove photo ${idx + 1}`}
+                                className="text-slate-400 hover:text-rose-600"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
 
@@ -3156,32 +3625,121 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     </div>
                   </div>
 
-                  <div className="grid sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                        Description
-                      </label>
-                      <textarea
-                        rows={2}
-                        value={description}
-                        onChange={(e) => setDescription(e.target.value)}
-                        placeholder="Hinglish product summary..."
-                        className="w-full p-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-900 dark:text-white"
-                      />
+                    <div className="p-4 rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-bold text-slate-900 dark:text-white">
+                          Product Color Variants (Optional)
+                        </div>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Tap chips or type custom colors (comma-separated)
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {[
+                          'Black',
+                          'Blue',
+                          'Red',
+                          'Gold',
+                          'Silver',
+                          'White',
+                          'Green',
+                          'Grey',
+                          'Rose Gold',
+                        ].map((presetColor) => {
+                          const selected = productColors.some(
+                            (c) => c.toLowerCase() === presetColor.toLowerCase(),
+                          );
+                          return (
+                            <button
+                              key={presetColor}
+                              type="button"
+                              onClick={() =>
+                                handleToggleProductColor(presetColor)
+                              }
+                              className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                                selected
+                                  ? 'bg-blue-700 border-blue-700 text-white'
+                                  : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-blue-500'
+                              }`}
+                            >
+                              {presetColor}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={colorDraftInput}
+                          onChange={(e) => setColorDraftInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleAddColorFromInput();
+                            }
+                          }}
+                          placeholder="Add custom colors e.g. Midnight Blue, Titanium Grey"
+                          className="flex-1 h-9 px-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleAddColorFromInput}
+                          className="h-9 px-3 rounded-xl bg-slate-900 dark:bg-slate-800 text-white text-xs font-semibold"
+                        >
+                          Add Color
+                        </button>
+                      </div>
+
+                      {productColors.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          {productColors.map((col) => (
+                            <span
+                              key={col}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 text-xs font-semibold text-blue-800 dark:text-blue-200"
+                            >
+                              <span>{col}</span>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleProductColor(col)}
+                                aria-label={`Remove color ${col}`}
+                                className="hover:text-rose-600"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                        Spec Bullets (one per line)
-                      </label>
-                      <textarea
-                        rows={2}
-                        value={specsText}
-                        onChange={(e) => setSpecsText(e.target.value)}
-                        placeholder="5000mAh Battery&#10;1 Year Warranty"
-                        className="w-full p-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-900 dark:text-white"
-                      />
+
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                          Description
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={description}
+                          onChange={(e) => setDescription(e.target.value)}
+                          placeholder="Hinglish product summary..."
+                          className="w-full p-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-900 dark:text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                          Spec Bullets (one per line)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={specsText}
+                          onChange={(e) => setSpecsText(e.target.value)}
+                          placeholder="5000mAh Battery&#10;1 Year Warranty"
+                          className="w-full p-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-900 dark:text-white"
+                        />
+                      </div>
                     </div>
-                  </div>
 
                   <div className="flex flex-wrap items-center gap-3">
                     <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
@@ -3330,7 +3888,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
               </div>
               <div className="space-y-1">
                 <h4 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                  Are you sure you want to delete this?
+                  {confirmDialog.heading ||
+                    'Are you sure you want to delete this?'}
                 </h4>
                 <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
                   {confirmDialog.title}
@@ -3365,7 +3924,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                 className="h-10 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>{confirmBusy ? 'Deleting...' : 'Yes, Delete'}</span>
+                <span>
+                  {confirmBusy
+                    ? 'Deleting...'
+                    : confirmDialog.confirmLabel || 'Yes, Delete'}
+                </span>
               </button>
             </div>
           </div>

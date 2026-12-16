@@ -1,8 +1,11 @@
 import {
   DEFAULT_CATEGORY_TAXONOMY,
+  DEFAULT_DELIVERY_PINCODE_RULES,
   DEFAULT_LOYALTY_TIERS,
   DEFAULT_REPAIR_BANNER_SETTINGS,
   DEFAULT_REPAIR_PARTS,
+  normalizePincode,
+  parseDeliveryPincodeEntries,
   type CategoryTaxonomy,
   type Customer,
   type LoyaltyTierConfig,
@@ -14,8 +17,10 @@ import {
   type OrderStatus,
   type PaymentMethod,
   type Product,
+  type ProductReview,
   type RepairBannerSettings,
   type ServicePincode,
+  type ServicePincodeRule,
   type StoreSettings,
 } from '../types.ts';
 
@@ -31,6 +36,8 @@ export interface CustomerExtraMeta {
 export interface ProductExtraMeta {
   attributes?: Record<string, string>;
   featuredPriority?: number;
+  images?: string[];
+  colors?: string[];
 }
 
 export interface PendingOtpMeta {
@@ -53,6 +60,8 @@ export interface StoreSettingsMetaJson {
   referralRewardFriend?: number;
   loyaltyTiers?: LoyaltyTierConfig[];
   categoryTaxonomy?: CategoryTaxonomy[];
+  deliveryPincodes?: Array<string | ServicePincodeRule>;
+  defaultPincodesSeeded?: boolean;
   adminPinHash?: string | null;
   adminLockout?: AdminLockoutMeta;
   offlineSales?: OfflineSale[];
@@ -60,6 +69,7 @@ export interface StoreSettingsMetaJson {
   nextOrderNumber?: number;
   customerExtras?: Record<string, CustomerExtraMeta>;
   productExtras?: Record<string, ProductExtraMeta>;
+  productReviews?: ProductReview[];
   pendingOtps?: Record<string, PendingOtpMeta>;
 }
 
@@ -106,6 +116,22 @@ export function mapSettingsRow(row: Record<string, unknown> | null | undefined):
         : DEFAULT_REPAIR_PARTS.map((p) => ({ ...p })),
   };
 
+  const rawSavedPins = Array.isArray(meta.deliveryPincodes)
+    ? meta.deliveryPincodes
+    : Array.isArray(row?.delivery_pincodes)
+      ? (row.delivery_pincodes as unknown[])
+      : [];
+  const mergedRuleMap = new Map<string, ServicePincodeRule>();
+  for (const defRule of DEFAULT_DELIVERY_PINCODE_RULES) {
+    mergedRuleMap.set(normalizePincode(defRule.pincode), { ...defRule });
+  }
+  for (const savedRule of parseDeliveryPincodeEntries(rawSavedPins)) {
+    mergedRuleMap.set(normalizePincode(savedRule.pincode), savedRule);
+  }
+  const mergedDeliveryPincodes = Array.from(mergedRuleMap.values()).sort(
+    (a, b) => a.pincode.localeCompare(b.pincode),
+  );
+
   const settings: StoreSettings = {
     offerTickerText:
       typeof row?.marquee_text === 'string' && row.marquee_text.trim()
@@ -132,6 +158,7 @@ export function mapSettingsRow(row: Record<string, unknown> | null | undefined):
         ? meta.loyaltyTiers
         : DEFAULT_LOYALTY_TIERS.map((t) => ({ ...t })),
     repairBanner,
+    deliveryPincodes: mergedDeliveryPincodes,
   };
 
   return { settings, meta };
@@ -162,6 +189,30 @@ export function mapProductRow(
     }
   }
 
+  const coverImage = String(row.image_url || 'svg:generic');
+  const rawImages = Array.isArray(row.images)
+    ? (row.images as unknown[]).map(String)
+    : Array.isArray(extra?.images)
+      ? extra.images
+      : [];
+  const mergedImages = Array.from(
+    new Set(
+      [...rawImages, coverImage]
+        .map((u) => (typeof u === 'string' ? u.trim() : ''))
+        .filter((u) => Boolean(u) && !(u === 'svg:generic' && rawImages.length > 0)),
+    ),
+  ).slice(0, 5);
+  const resolvedCover = mergedImages[0] || coverImage || 'svg:generic';
+
+  const rawColors = Array.isArray(row.colors)
+    ? (row.colors as unknown[]).map(String)
+    : Array.isArray(extra?.colors)
+      ? extra.colors
+      : [];
+  const cleanedColors = Array.from(
+    new Set(rawColors.map((c) => String(c).trim()).filter(Boolean)),
+  );
+
   return {
     id: String(row.id),
     title: String(row.name || 'Store Product'),
@@ -177,7 +228,9 @@ export function mapProductRow(
       25,
       Math.max(5, Math.round(Number(row.qr_discount_percent) || 10)),
     ),
-    imageUrl: String(row.image_url || 'svg:generic'),
+    imageUrl: resolvedCover,
+    ...(mergedImages.length > 0 ? { images: mergedImages } : {}),
+    ...(cleanedColors.length > 0 ? { colors: cleanedColors } : {}),
     inStock: row.in_stock !== false,
     isFeatured: Boolean(row.is_featured),
     featuredPriority: extra?.featuredPriority ?? (row.is_featured ? 1 : 10),
@@ -185,10 +238,42 @@ export function mapProductRow(
   };
 }
 
+export function mapProductReviewRow(
+  row: Record<string, unknown>,
+): ProductReview {
+  const rawPhotos = Array.isArray(row.photos)
+    ? (row.photos as unknown[]).map((p) => String(p).trim()).filter(Boolean)
+    : [];
+  return {
+    id: String(row.id),
+    productId: String(row.product_id || row.productId || ''),
+    customerId: row.customer_id
+      ? String(row.customer_id)
+      : row.customerId
+        ? String(row.customerId)
+        : undefined,
+    customerName: String(
+      row.customer_name || row.customerName || 'Verified Customer',
+    ),
+    customerMobile: row.customer_mobile
+      ? String(row.customer_mobile)
+      : row.customerMobile
+        ? String(row.customerMobile)
+        : undefined,
+    rating: Math.min(5, Math.max(1, Math.round(Number(row.rating) || 5))),
+    comment: String(row.comment || '').trim(),
+    ...(rawPhotos.length > 0 ? { photos: rawPhotos.slice(0, 3) } : {}),
+    verifiedBuyer: Boolean(row.verified_buyer ?? row.verifiedBuyer),
+    createdAt: String(
+      row.created_at || row.createdAt || new Date().toISOString(),
+    ),
+  };
+}
+
 export function mapPincodeRow(row: Record<string, unknown>): ServicePincode {
   return {
     id: String(row.id),
-    pincode: String(row.pincode || ''),
+    pincode: normalizePincode(row.pincode),
     villageName: String(row.area_name || ''),
     district: row.district === 'Umaria' ? 'Umaria' : 'Shahdol',
     deliveryCharge: Math.max(0, Math.round(Number(row.delivery_charge) || 0)),
@@ -286,7 +371,7 @@ export function mapOrderRow(row: Record<string, unknown>): Order {
     customerName: String(row.customer_name || 'Customer'),
     mobile: String(row.customer_phone || ''),
     address: String(row.address || ''),
-    pincode: String(row.pincode || ''),
+    pincode: normalizePincode(row.pincode),
     villageName:
       typeof meta.villageName === 'string' && meta.villageName
         ? meta.villageName
