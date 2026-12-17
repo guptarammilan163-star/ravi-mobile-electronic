@@ -685,10 +685,40 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 </div>
               </div>
 
-              {/* Meesho-Style 2-Line Pricing */}
-              <div className="space-y-2 tabular-nums">
-                {/* Line 1: Selling Price, Crossed MRP & Discount % */}
-                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+              {/* Store Card First Pricing Breakdown */}
+              {resolvedCardDiscount > 0 ? (
+                <div className="space-y-1.5 tabular-nums">
+                  {/* Primary Prominent Line: Store Card Final Price */}
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white leading-none">
+                      ₹{finalCardPrice.toLocaleString('en-IN')}
+                    </span>
+                    <span className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] sm:text-xs font-extrabold leading-tight whitespace-nowrap shadow-xs">
+                      with Store Card • {resolvedCardDiscount}% Card Off
+                    </span>
+                  </div>
+
+                  {/* Secondary Smaller Line: Regular Selling Price, Crossed MRP & Discount % */}
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                    <span className="font-medium">
+                      Selling Price: ₹{product.price.toLocaleString('en-IN')}
+                    </span>
+                    {product.mrp > product.price && (
+                      <>
+                        <span className="text-slate-400 line-through">
+                          ₹{product.mrp.toLocaleString('en-IN')}
+                        </span>
+                        {line1DiscountPct > 0 && (
+                          <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                            {line1DiscountPct}% off
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 tabular-nums">
                   <span className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">
                     ₹{product.price.toLocaleString('en-IN')}
                   </span>
@@ -705,19 +735,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                     </>
                   )}
                 </div>
-
-                {/* Line 2: Store Loyalty / Offer Card Effective Price & Card Discount % */}
-                {resolvedCardDiscount > 0 && (
-                  <div className="inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/80">
-                    <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
-                      ₹{finalCardPrice.toLocaleString('en-IN')} with Store Card
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[11px] font-extrabold leading-tight whitespace-nowrap">
-                      ({resolvedCardDiscount}% Card Off)
-                    </span>
-                  </div>
-                )}
-              </div>
+              )}
 
               {/* Color Selection Variants */}
               {colors.length > 0 && (

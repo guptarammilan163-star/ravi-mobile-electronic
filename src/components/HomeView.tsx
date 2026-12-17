@@ -171,7 +171,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
           </div>
 
-          <div className="col-span-5 sm:col-span-6 relative min-h-[142px] sm:min-h-[220px]">
+          <div className="col-span-5 sm:col-span-6 relative min-h-[190px] sm:min-h-[250px] bg-white flex items-center justify-center overflow-hidden">
             <img
               src={
                 heroBannerUrl ||
@@ -181,9 +181,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
               decoding="async"
               fetchPriority="high"
               referrerPolicy="no-referrer"
-              className="w-full h-full object-cover absolute inset-0"
+              className="absolute inset-0 w-full h-full object-contain p-0.5 sm:p-1"
             />
-            <div className="absolute inset-0 bg-gradient-to-r from-[#DC2626] via-[#DC2626]/20 to-transparent pointer-events-none" />
           </div>
         </div>
 

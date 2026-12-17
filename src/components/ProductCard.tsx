@@ -121,34 +121,54 @@ export const ProductCard: React.FC<ProductCardProps> = ({
             {product.title}
           </button>
 
-          {/* Line 1: Meesho-style Selling Price, Crossed MRP & Discount % */}
-          <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 tabular-nums">
-            <span className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
-              ₹{product.price.toLocaleString('en-IN')}
-            </span>
-            {product.mrp > product.price && (
-              <>
-                <span className="text-[11px] text-slate-400 line-through">
-                  ₹{product.mrp.toLocaleString('en-IN')}
+          {resolvedCardDiscount > 0 ? (
+            <div className="space-y-1 tabular-nums">
+              {/* Primary Prominent Line: Store Card Final Price */}
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                <span className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white leading-tight">
+                  ₹{finalCardPrice.toLocaleString('en-IN')}
                 </span>
-                {line1DiscountPct > 0 && (
-                  <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
-                    {line1DiscountPct}% off
-                  </span>
-                )}
-              </>
-            )}
-          </div>
+                <span className="px-1.5 py-0.5 rounded-md bg-emerald-600 text-white text-[9px] sm:text-[10px] font-extrabold leading-tight whitespace-nowrap">
+                  with Store Card • {resolvedCardDiscount}% Card Off
+                </span>
+              </div>
 
-          {/* Line 2: Store Loyalty / Offer Card Effective Price & Card Discount % */}
-          {resolvedCardDiscount > 0 && (
-            <div className="flex flex-wrap items-center gap-1 px-1.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200/80 dark:border-emerald-800/70 tabular-nums">
-              <span className="text-[10px] sm:text-[11px] font-bold text-slate-800 dark:text-slate-100 leading-tight">
-                ₹{finalCardPrice.toLocaleString('en-IN')} with Store Card
+              {/* Secondary Smaller Line: Regular Selling Price, Crossed MRP & Regular Discount % */}
+              <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400">
+                <span className="font-medium">
+                  Selling Price: ₹{product.price.toLocaleString('en-IN')}
+                </span>
+                {product.mrp > product.price && (
+                  <>
+                    <span className="text-slate-400 line-through">
+                      ₹{product.mrp.toLocaleString('en-IN')}
+                    </span>
+                    {line1DiscountPct > 0 && (
+                      <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                        {line1DiscountPct}% off
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 tabular-nums">
+              <span className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white">
+                ₹{product.price.toLocaleString('en-IN')}
               </span>
-              <span className="px-1.5 py-0.5 rounded-full bg-emerald-600 text-white text-[9px] sm:text-[10px] font-extrabold leading-none whitespace-nowrap">
-                ({resolvedCardDiscount}% Card Off)
-              </span>
+              {product.mrp > product.price && (
+                <>
+                  <span className="text-[11px] text-slate-400 line-through">
+                    ₹{product.mrp.toLocaleString('en-IN')}
+                  </span>
+                  {line1DiscountPct > 0 && (
+                    <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
+                      {line1DiscountPct}% off
+                    </span>
+                  )}
+                </>
+              )}
             </div>
           )}
 
