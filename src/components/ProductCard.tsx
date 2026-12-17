@@ -4,6 +4,7 @@ import { shareProduct } from '../lib/product-share.ts';
 import {
   getProductColors,
   getProductImages,
+  normalizeStoreCardDiscountPercent,
   type Product,
   type ProductRatingSummary,
 } from '../types.ts';
@@ -13,6 +14,7 @@ interface ProductCardProps {
   product: Product;
   isWishlisted: boolean;
   inCartQty: number;
+  cardDiscountPercent?: number;
   ratingSummary?: ProductRatingSummary;
   onToggleWishlist: (productId: string) => void;
   onAddToCart: (product: Product, selectedColor?: string) => void;
@@ -24,6 +26,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({
   product,
   isWishlisted,
   inCartQty,
+  cardDiscountPercent,
   ratingSummary,
   onToggleWishlist,
   onAddToCart,
@@ -34,6 +37,16 @@ export const ProductCard: React.FC<ProductCardProps> = ({
   const [copiedShare, setCopiedShare] = useState(false);
   const coverImage = getProductImages(product)[0];
   const defaultColor = getProductColors(product)[0];
+  const line1DiscountPct =
+    product.mrp > product.price
+      ? Math.round(((product.mrp - product.price) / product.mrp) * 100)
+      : 0;
+  const resolvedCardDiscount =
+    normalizeStoreCardDiscountPercent(cardDiscountPercent);
+  const finalCardPrice = Math.max(
+    1,
+    Math.round(product.price * (1 - resolvedCardDiscount / 100)),
+  );
 
   const handleShare = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -108,39 +121,64 @@ export const ProductCard: React.FC<ProductCardProps> = ({
             {product.title}
           </button>
 
-          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums">
+          {/* Line 1: Meesho-style Selling Price, Crossed MRP & Discount % */}
+          <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 tabular-nums">
             <span className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
               ₹{product.price.toLocaleString('en-IN')}
             </span>
             {product.mrp > product.price && (
-              <span className="text-[11px] text-slate-400 line-through">
-                ₹{product.mrp.toLocaleString('en-IN')}
-              </span>
-            )}
-            {ratingSummary && ratingSummary.totalCount > 0 && (
-              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-bold leading-none">
-                <span>{ratingSummary.averageRating.toFixed(1)}</span>
-                <Star className="w-2.5 h-2.5 fill-current" />
-                <span className="text-emerald-100 font-normal">
-                  ({ratingSummary.totalCount})
+              <>
+                <span className="text-[11px] text-slate-400 line-through">
+                  ₹{product.mrp.toLocaleString('en-IN')}
                 </span>
-              </span>
+                {line1DiscountPct > 0 && (
+                  <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
+                    {line1DiscountPct}% off
+                  </span>
+                )}
+              </>
             )}
-            {isMobile &&
-              (onCheckEmi ? (
-                <button
-                  type="button"
-                  onClick={() => onCheckEmi(product)}
-                  className="px-1.5 py-0.5 rounded bg-emerald-600/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-600/25 text-[10px] font-extrabold leading-none whitespace-nowrap hover:bg-emerald-600/25 transition-colors"
-                >
-                  0% EMI
-                </button>
-              ) : (
-                <span className="px-1.5 py-0.5 rounded bg-emerald-600/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-600/25 text-[10px] font-extrabold leading-none whitespace-nowrap">
-                  0% EMI
-                </span>
-              ))}
           </div>
+
+          {/* Line 2: Store Loyalty / Offer Card Effective Price & Card Discount % */}
+          {resolvedCardDiscount > 0 && (
+            <div className="flex flex-wrap items-center gap-1 px-1.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200/80 dark:border-emerald-800/70 tabular-nums">
+              <span className="text-[10px] sm:text-[11px] font-bold text-slate-800 dark:text-slate-100 leading-tight">
+                ₹{finalCardPrice.toLocaleString('en-IN')} with Store Card
+              </span>
+              <span className="px-1.5 py-0.5 rounded-full bg-emerald-600 text-white text-[9px] sm:text-[10px] font-extrabold leading-none whitespace-nowrap">
+                ({resolvedCardDiscount}% Card Off)
+              </span>
+            </div>
+          )}
+
+          {((ratingSummary && ratingSummary.totalCount > 0) || isMobile) && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 tabular-nums">
+              {ratingSummary && ratingSummary.totalCount > 0 && (
+                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-bold leading-none">
+                  <span>{ratingSummary.averageRating.toFixed(1)}</span>
+                  <Star className="w-2.5 h-2.5 fill-current" />
+                  <span className="text-emerald-100 font-normal">
+                    ({ratingSummary.totalCount})
+                  </span>
+                </span>
+              )}
+              {isMobile &&
+                (onCheckEmi ? (
+                  <button
+                    type="button"
+                    onClick={() => onCheckEmi(product)}
+                    className="px-1.5 py-0.5 rounded bg-emerald-600/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-600/25 text-[10px] font-extrabold leading-none whitespace-nowrap hover:bg-emerald-600/25 transition-colors"
+                  >
+                    0% EMI
+                  </button>
+                ) : (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-600/15 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-600/25 text-[10px] font-extrabold leading-none whitespace-nowrap">
+                    0% EMI
+                  </span>
+                ))}
+            </div>
+          )}
         </div>
 
         <button

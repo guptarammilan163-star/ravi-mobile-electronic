@@ -6,6 +6,7 @@ import {
   DEFAULT_REPAIR_PARTS,
   normalizeFeaturedProductsLimit,
   normalizePincode,
+  normalizeStoreCardDiscountPercent,
   parseDeliveryPincodeEntries,
   type CategoryTaxonomy,
   type Customer,
@@ -63,6 +64,7 @@ export interface StoreSettingsMetaJson {
   categoryTaxonomy?: CategoryTaxonomy[];
   deliveryPincodes?: Array<string | ServicePincodeRule>;
   featuredProductsLimit?: number;
+  storeCardDiscountPercent?: number;
   defaultPincodesSeeded?: boolean;
   adminPinHash?: string | null;
   adminLockout?: AdminLockoutMeta;
@@ -163,6 +165,9 @@ export function mapSettingsRow(row: Record<string, unknown> | null | undefined):
     deliveryPincodes: mergedDeliveryPincodes,
     featuredProductsLimit: normalizeFeaturedProductsLimit(
       meta.featuredProductsLimit,
+    ),
+    storeCardDiscountPercent: normalizeStoreCardDiscountPercent(
+      meta.storeCardDiscountPercent,
     ),
   };
 

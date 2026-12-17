@@ -9,6 +9,7 @@ import {
   mergeWithDefaultServicePincodes,
   normalizeFeaturedProductsLimit,
   normalizePincode,
+  normalizeStoreCardDiscountPercent,
   type CategoryTaxonomy,
   type Customer,
   type OfflineSale,
@@ -612,6 +613,9 @@ export function validateAndNormalizeBackupPayload(
       deliveryPincodes: syncedDeliveryRules,
       featuredProductsLimit: normalizeFeaturedProductsLimit(
         mergedRaw.featuredProductsLimit,
+      ),
+      storeCardDiscountPercent: normalizeStoreCardDiscountPercent(
+        mergedRaw.storeCardDiscountPercent,
       ),
     };
   }

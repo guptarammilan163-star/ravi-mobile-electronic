@@ -3,6 +3,7 @@ import jsQR from 'jsqr';
 import {
   AlertTriangle,
   Award,
+  BadgePercent,
   Ban,
   BarChart3,
   BellRing,
@@ -50,12 +51,14 @@ import {
   DEFAULT_ESTIMATED_DELIVERY_TIME,
   DEFAULT_FEATURED_PRODUCTS_LIMIT,
   DEFAULT_LOYALTY_TIERS,
+  DEFAULT_STORE_CARD_DISCOUNT_PERCENT,
   ORDER_STATUS_STEPS,
   getCategoryAttributeFields,
   getProductColors,
   getProductImages,
   normalizeFeaturedProductsLimit,
   normalizePincode,
+  normalizeStoreCardDiscountPercent,
   type CategoryTaxonomy,
   type Customer,
   type LoyaltyTierConfig,
@@ -153,7 +156,6 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [backupMsg, setBackupMsg] = useState('');
   const [backupError, setBackupError] = useState('');
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
-  const [pastedBackupOpen, setPastedBackupOpen] = useState(false);
   const [pastedBackupJson, setPastedBackupJson] = useState('');
   const [featuredLimitInput, setFeaturedLimitInput] = useState(
     String(
@@ -162,6 +164,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   );
   const [savingFeaturedLimit, setSavingFeaturedLimit] = useState(false);
   const [featuredLimitMsg, setFeaturedLimitMsg] = useState('');
+  const [storeCardDiscountInput, setStoreCardDiscountInput] = useState(
+    String(
+      settings.storeCardDiscountPercent ?? DEFAULT_STORE_CARD_DISCOUNT_PERCENT,
+    ),
+  );
+  const [savingCardDiscount, setSavingCardDiscount] = useState(false);
+  const [cardDiscountMsg, setCardDiscountMsg] = useState('');
 
   // --- TAB 2: Card & Wallet Controller ---
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -299,6 +308,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     setFeaturedLimitInput(
       String(
         normalizeFeaturedProductsLimit(settings.featuredProductsLimit),
+      ),
+    );
+    setStoreCardDiscountInput(
+      String(
+        normalizeStoreCardDiscountPercent(settings.storeCardDiscountPercent),
       ),
     );
   }, [settings]);
@@ -1561,7 +1575,6 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const handleRestorePastedJson = () => {
     triggerRestoreFromText(pastedBackupJson, 'Pasted Backup JSON', () => {
       setPastedBackupJson('');
-      setPastedBackupOpen(false);
     });
   };
 
@@ -1597,6 +1610,41 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       setFeaturedLimitMsg('Network error saving display limit.');
     } finally {
       setSavingFeaturedLimit(false);
+    }
+  };
+
+  const handleSaveStoreCardDiscount = async (
+    e?: React.FormEvent,
+    overrideValue?: number,
+  ) => {
+    if (e) e.preventDefault();
+    const discountValue = normalizeStoreCardDiscountPercent(
+      overrideValue ?? storeCardDiscountInput,
+    );
+    setStoreCardDiscountInput(String(discountValue));
+    setSavingCardDiscount(true);
+    setCardDiscountMsg('');
+    try {
+      const res = await fetch('/api/admin/settings', {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify({ storeCardDiscountPercent: discountValue }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setCardDiscountMsg(
+          data.error || 'Could not update Store Card discount %.',
+        );
+        return;
+      }
+      onSettingsUpdated(data.settings);
+      setCardDiscountMsg(
+        `Saved! All product cards & detail pages now display ${discountValue}% Store Card Off.`,
+      );
+    } catch {
+      setCardDiscountMsg('Network error saving Store Card discount.');
+    } finally {
+      setSavingCardDiscount(false);
     }
   };
 
@@ -2165,6 +2213,91 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     )}
                   </form>
 
+                  {/* Store Card Offer Line Discount % Controller */}
+                  <form
+                    onSubmit={(e) => void handleSaveStoreCardDiscount(e)}
+                    className="p-5 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="store-card-discount-input"
+                          className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2"
+                        >
+                          <BadgePercent className="w-4 h-4 text-emerald-600" />
+                          <span>Store Card Discount % (Product Offer Line)</span>
+                        </label>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Controls the Meesho-style &quot;with Store Card (% Card Off)&quot; offer price shown beneath selling price on every product card and detail page (0% to 50%, Default: 10%).
+                        </p>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs font-bold tabular-nums shrink-0">
+                        Active: {normalizeStoreCardDiscountPercent(settings.storeCardDiscountPercent)}% Card Off
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {[5, 10, 15, 20, 25].map((preset) => {
+                        const isSelected =
+                          Number(storeCardDiscountInput) === preset;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            disabled={savingCardDiscount}
+                            onClick={() =>
+                              void handleSaveStoreCardDiscount(undefined, preset)
+                            }
+                            className={`h-9 px-3.5 rounded-xl text-xs font-bold border transition-colors tabular-nums ${
+                              isSelected
+                                ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
+                                : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-emerald-500'
+                            }`}
+                          >
+                            {preset}% Off
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <input
+                        id="store-card-discount-input"
+                        type="number"
+                        min={0}
+                        max={50}
+                        required
+                        value={storeCardDiscountInput}
+                        onChange={(e) =>
+                          setStoreCardDiscountInput(e.target.value)
+                        }
+                        placeholder="e.g. 10"
+                        className="w-36 h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono font-bold text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="submit"
+                        disabled={savingCardDiscount}
+                        className="min-h-[40px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold transition-colors"
+                      >
+                        {savingCardDiscount
+                          ? 'Saving...'
+                          : 'Save Card Discount'}
+                      </button>
+                    </div>
+
+                    {cardDiscountMsg && (
+                      <p
+                        className={`text-xs font-semibold ${
+                          /error|could not/i.test(cardDiscountMsg)
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        {cardDiscountMsg}
+                      </p>
+                    )}
+                  </form>
+
                   {/* 1-Click Full Store Backup (.json) & Emergency Recovery */}
                   <div className="p-5 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
                     <div className="flex flex-wrap items-start justify-between gap-3">
@@ -2211,68 +2344,54 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       <input
                         ref={restoreInputRef}
                         type="file"
-                        accept=".json,.txt,application/json,text/plain,*/*"
                         onChange={(e) => void handleRestoreFileChange(e)}
                         className="hidden"
                       />
                     </div>
 
-                    {/* Collapsible Fallback: Paste Backup JSON Text */}
-                    <div className="pt-1 border-t border-slate-200 dark:border-slate-800 space-y-3">
-                      <button
-                        type="button"
-                        onClick={() => setPastedBackupOpen((prev) => !prev)}
-                        aria-expanded={pastedBackupOpen}
-                        className="text-xs font-bold text-blue-700 dark:text-blue-400 hover:underline inline-flex items-center gap-1.5"
+                    {/* Direct Fallback: Paste Backup File Text Here */}
+                    <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                      <label
+                        htmlFor="paste-backup-json-textarea"
+                        className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5"
                       >
-                        <FileText className="w-3.5 h-3.5 shrink-0" />
-                        <span>
-                          {pastedBackupOpen
-                            ? 'Hide Paste Backup JSON Text'
-                            : 'Or Paste Backup JSON Text (Mobile Fallback)'}
-                        </span>
-                      </button>
-
-                      {pastedBackupOpen && (
-                        <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                            If your phone browser restricts choosing <code className="font-mono">.json</code> files, open the backup file in any text/viewer app, copy all text, paste it below, and tap <strong>Restore Now</strong>.
-                          </p>
-                          <textarea
-                            rows={5}
-                            value={pastedBackupJson}
-                            onChange={(e) => setPastedBackupJson(e.target.value)}
-                            placeholder='Paste full backup JSON text starting with { "backupVersion": 1, ... }'
-                            className="w-full p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
-                          />
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              disabled={
-                                restoreLoading ||
-                                backupLoading ||
-                                !pastedBackupJson.trim()
-                              }
-                              onClick={handleRestorePastedJson}
-                              className="min-h-[38px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                              <span>
-                                {restoreLoading ? 'Restoring...' : 'Restore Now'}
-                              </span>
-                            </button>
-                            {pastedBackupJson && (
-                              <button
-                                type="button"
-                                onClick={() => setPastedBackupJson('')}
-                                className="h-9 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300"
-                              >
-                                Clear Text
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      )}
+                        <FileText className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0" />
+                        <span>Or Paste Backup File Text Here</span>
+                      </label>
+                      <textarea
+                        id="paste-backup-json-textarea"
+                        rows={4}
+                        value={pastedBackupJson}
+                        onChange={(e) => setPastedBackupJson(e.target.value)}
+                        placeholder='Open your backup .json file in any text viewer, copy all text, paste it here ({ "backupVersion": 1, ... }), and tap Restore from Text'
+                        className="w-full p-3 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          disabled={
+                            restoreLoading ||
+                            backupLoading ||
+                            !pastedBackupJson.trim()
+                          }
+                          onClick={handleRestorePastedJson}
+                          className="min-h-[38px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>
+                            {restoreLoading ? 'Restoring...' : 'Restore from Text'}
+                          </span>
+                        </button>
+                        {pastedBackupJson && (
+                          <button
+                            type="button"
+                            onClick={() => setPastedBackupJson('')}
+                            className="h-9 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300"
+                          >
+                            Clear Text
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     {backupMsg && (
@@ -2305,7 +2424,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
                         Manage customer wallets, points, 5%–25% discounts, block
-                        cards, or issue new offline QR cards
+                        cards, or issue new offline QR cards · Store Card Offer:{' '}
+                        <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                          {normalizeStoreCardDiscountPercent(settings.storeCardDiscountPercent)}% Card Off
+                        </span>
                       </p>
                     </div>
                     <div className="flex items-center gap-2">

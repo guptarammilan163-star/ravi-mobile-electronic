@@ -40,6 +40,7 @@ interface HomeViewProps {
   heroBannerUrl?: string;
   repairBanner?: RepairBannerSettings;
   featuredProductsLimit?: number;
+  cardDiscountPercent?: number;
   wishlistIds: string[];
   cartQuantities: Record<string, number>;
   reviewSummaries?: Record<string, ProductRatingSummary>;
@@ -95,6 +96,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   heroBannerUrl,
   repairBanner,
   featuredProductsLimit,
+  cardDiscountPercent,
   wishlistIds,
   cartQuantities,
   reviewSummaries,
@@ -284,6 +286,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 product={product}
                 isWishlisted={wishlistIds.includes(product.id)}
                 inCartQty={cartQuantities[product.id] || 0}
+                cardDiscountPercent={cardDiscountPercent}
                 ratingSummary={reviewSummaries?.[product.id]}
                 onToggleWishlist={onToggleWishlist}
                 onAddToCart={onAddToCart}

@@ -10,6 +10,7 @@ import {
   mergeWithDefaultServicePincodes,
   normalizeFeaturedProductsLimit,
   normalizePincode,
+  normalizeStoreCardDiscountPercent,
   type CategoryTaxonomy,
   type Customer,
   type OfflineSale,
@@ -135,6 +136,9 @@ function buildMetaJson(db: StoreDatabase): StoreSettingsMetaJson {
     ),
     featuredProductsLimit: normalizeFeaturedProductsLimit(
       db.settings.featuredProductsLimit,
+    ),
+    storeCardDiscountPercent: normalizeStoreCardDiscountPercent(
+      db.settings.storeCardDiscountPercent,
     ),
     defaultPincodesSeeded: true,
     adminPinHash: db.adminPinHash,

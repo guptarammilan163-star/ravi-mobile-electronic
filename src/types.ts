@@ -134,9 +134,11 @@ export interface StoreSettings {
   repairBanner?: RepairBannerSettings;
   deliveryPincodes?: Array<string | ServicePincodeRule>;
   featuredProductsLimit?: number;
+  storeCardDiscountPercent?: number;
 }
 
 export const DEFAULT_FEATURED_PRODUCTS_LIMIT = 12;
+export const DEFAULT_STORE_CARD_DISCOUNT_PERCENT = 10;
 
 export function normalizeFeaturedProductsLimit(raw: unknown): number {
   const num = Number(raw);
@@ -144,6 +146,17 @@ export function normalizeFeaturedProductsLimit(raw: unknown): number {
     return DEFAULT_FEATURED_PRODUCTS_LIMIT;
   }
   return Math.min(500, Math.max(1, Math.round(num)));
+}
+
+export function normalizeStoreCardDiscountPercent(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === '') {
+    return DEFAULT_STORE_CARD_DISCOUNT_PERCENT;
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    return DEFAULT_STORE_CARD_DISCOUNT_PERCENT;
+  }
+  return Math.min(50, Math.max(0, Math.round(num)));
 }
 
 export interface Product {
@@ -354,6 +367,7 @@ export const DEFAULT_SETTINGS: StoreSettings = {
   logoUrl: '',
   deliveryPincodes: DEFAULT_DELIVERY_PINCODE_RULES.map((r) => ({ ...r })),
   featuredProductsLimit: DEFAULT_FEATURED_PRODUCTS_LIMIT,
+  storeCardDiscountPercent: DEFAULT_STORE_CARD_DISCOUNT_PERCENT,
 };
 
 export function normalizePincode(value: unknown): string {

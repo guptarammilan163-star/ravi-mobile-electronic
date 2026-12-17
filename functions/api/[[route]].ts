@@ -15,6 +15,7 @@ import {
   mergeWithDefaultServicePincodes,
   normalizeFeaturedProductsLimit,
   normalizePincode,
+  normalizeStoreCardDiscountPercent,
   toLightweightProduct,
   type CategoryTaxonomy,
   type Customer,
@@ -610,6 +611,9 @@ function buildMetaJson(db: EdgeStoreState): StoreSettingsMetaJson {
     ),
     featuredProductsLimit: normalizeFeaturedProductsLimit(
       db.settings.featuredProductsLimit,
+    ),
+    storeCardDiscountPercent: normalizeStoreCardDiscountPercent(
+      db.settings.storeCardDiscountPercent,
     ),
     defaultPincodesSeeded: true,
     adminPinHash: db.adminPinHash,
@@ -3118,6 +3122,11 @@ Guidelines:
       if (body.featuredProductsLimit !== undefined) {
         db.settings.featuredProductsLimit = normalizeFeaturedProductsLimit(
           body.featuredProductsLimit,
+        );
+      }
+      if (body.storeCardDiscountPercent !== undefined) {
+        db.settings.storeCardDiscountPercent = normalizeStoreCardDiscountPercent(
+          body.storeCardDiscountPercent,
         );
       }
       if (Array.isArray(body.loyaltyTiers)) {

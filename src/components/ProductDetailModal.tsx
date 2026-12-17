@@ -23,6 +23,7 @@ import {
   getCategoryAttributeFields,
   getProductColors,
   getProductImages,
+  normalizeStoreCardDiscountPercent,
   type Customer,
   type Product,
   type ProductRatingSummary,
@@ -40,6 +41,7 @@ interface ProductDetailModalProps {
   allProducts?: Product[];
   pincodes: ServicePincode[];
   deliveryPincodes?: Array<string | ServicePincodeRule>;
+  cardDiscountPercent?: number;
   isWishlisted: boolean;
   wishlistIds?: string[];
   cartQuantities?: Record<string, number>;
@@ -100,6 +102,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   allProducts = [],
   pincodes,
   deliveryPincodes,
+  cardDiscountPercent,
   isWishlisted,
   wishlistIds = [],
   cartQuantities = {},
@@ -442,8 +445,15 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
     }
   };
 
-  const qrMemberPrice = Math.round(
-    product.price * (1 - product.qrDiscountPercent / 100),
+  const line1DiscountPct =
+    product.mrp > product.price
+      ? Math.round(((product.mrp - product.price) / product.mrp) * 100)
+      : 0;
+  const resolvedCardDiscount =
+    normalizeStoreCardDiscountPercent(cardDiscountPercent);
+  const finalCardPrice = Math.max(
+    1,
+    Math.round(product.price * (1 - resolvedCardDiscount / 100)),
   );
   const attrFields = getCategoryAttributeFields(product.category);
   const populatedAttrs = attrFields.filter(
@@ -675,25 +685,38 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 </div>
               </div>
 
-              {/* Pricing */}
-              <div className="space-y-1 tabular-nums">
-                <div className="flex items-baseline gap-2.5">
-                  <span className="text-2xl font-extrabold text-slate-900 dark:text-white">
+              {/* Meesho-Style 2-Line Pricing */}
+              <div className="space-y-2 tabular-nums">
+                {/* Line 1: Selling Price, Crossed MRP & Discount % */}
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                  <span className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">
                     ₹{product.price.toLocaleString('en-IN')}
                   </span>
                   {product.mrp > product.price && (
-                    <span className="text-sm text-slate-400 line-through">
-                      ₹{product.mrp.toLocaleString('en-IN')}
-                    </span>
+                    <>
+                      <span className="text-sm sm:text-base text-slate-400 line-through">
+                        ₹{product.mrp.toLocaleString('en-IN')}
+                      </span>
+                      {line1DiscountPct > 0 && (
+                        <span className="text-sm font-bold text-emerald-600 dark:text-emerald-400">
+                          {line1DiscountPct}% off
+                        </span>
+                      )}
+                    </>
                   )}
-                  <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                    {product.discountPercent}% off
-                  </span>
                 </div>
-                <p className="text-xs font-semibold text-amber-600 dark:text-amber-400">
-                  QR Card Price: ₹{qrMemberPrice.toLocaleString('en-IN')} (5%–25%
-                  Tiered Loyalty Profit)
-                </p>
+
+                {/* Line 2: Store Loyalty / Offer Card Effective Price & Card Discount % */}
+                {resolvedCardDiscount > 0 && (
+                  <div className="inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/80">
+                    <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                      ₹{finalCardPrice.toLocaleString('en-IN')} with Store Card
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[11px] font-extrabold leading-tight whitespace-nowrap">
+                      ({resolvedCardDiscount}% Card Off)
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Color Selection Variants */}
@@ -1182,6 +1205,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                     product={sim}
                     isWishlisted={wishlistIds.includes(sim.id)}
                     inCartQty={cartQuantities[sim.id] || 0}
+                    cardDiscountPercent={resolvedCardDiscount}
                     ratingSummary={reviewSummaries?.[sim.id]}
                     onToggleWishlist={onToggleWishlist}
                     onAddToCart={onAddToCart}

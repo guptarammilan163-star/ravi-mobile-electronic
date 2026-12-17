@@ -43,6 +43,7 @@ import {
   getLoyaltyTierInfo,
   normalizeFeaturedProductsLimit,
   normalizePincode,
+  normalizeStoreCardDiscountPercent,
   toLightweightProduct,
   type Customer,
   type LoyaltyTierConfig,
@@ -1905,6 +1906,11 @@ Guidelines:
       if (req.body?.featuredProductsLimit !== undefined) {
         db.settings.featuredProductsLimit = normalizeFeaturedProductsLimit(
           req.body.featuredProductsLimit,
+        );
+      }
+      if (req.body?.storeCardDiscountPercent !== undefined) {
+        db.settings.storeCardDiscountPercent = normalizeStoreCardDiscountPercent(
+          req.body.storeCardDiscountPercent,
         );
       }
       if (Array.isArray(req.body?.loyaltyTiers)) {

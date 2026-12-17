@@ -797,6 +797,7 @@ export default function App() {
             heroBannerUrl={settings.heroBannerUrl}
             repairBanner={settings.repairBanner}
             featuredProductsLimit={settings.featuredProductsLimit}
+            cardDiscountPercent={settings.storeCardDiscountPercent}
             wishlistIds={wishlistIds}
             cartQuantities={cartQuantities}
             reviewSummaries={reviewSummaries}
@@ -820,6 +821,7 @@ export default function App() {
             categoryTaxonomy={categoryTaxonomy}
             selectedCategory={selectedCategory}
             language={language}
+            cardDiscountPercent={settings.storeCardDiscountPercent}
             onSelectCategory={setSelectedCategory}
             wishlistIds={wishlistIds}
             cartQuantities={cartQuantities}
@@ -895,6 +897,7 @@ export default function App() {
         allProducts={products}
         pincodes={pincodes}
         deliveryPincodes={settings.deliveryPincodes}
+        cardDiscountPercent={settings.storeCardDiscountPercent}
         isWishlisted={
           selectedProduct ? wishlistIds.includes(selectedProduct.id) : false
         }

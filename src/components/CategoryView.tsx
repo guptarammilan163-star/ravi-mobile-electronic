@@ -32,6 +32,7 @@ interface CategoryViewProps {
   categoryTaxonomy: CategoryTaxonomy[];
   selectedCategory: CategoryFilter;
   language?: AppLanguage;
+  cardDiscountPercent?: number;
   onSelectCategory: (cat: CategoryFilter) => void;
   wishlistIds: string[];
   cartQuantities: Record<string, number>;
@@ -67,6 +68,7 @@ export const CategoryView: React.FC<CategoryViewProps> = ({
   categoryTaxonomy,
   selectedCategory,
   language = 'en',
+  cardDiscountPercent,
   onSelectCategory,
   wishlistIds,
   cartQuantities,
@@ -470,6 +472,7 @@ export const CategoryView: React.FC<CategoryViewProps> = ({
                   product={product}
                   isWishlisted={wishlistIds.includes(product.id)}
                   inCartQty={cartQuantities[product.id] || 0}
+                  cardDiscountPercent={cardDiscountPercent}
                   ratingSummary={reviewSummaries?.[product.id]}
                   onToggleWishlist={onToggleWishlist}
                   onAddToCart={onAddToCart}
