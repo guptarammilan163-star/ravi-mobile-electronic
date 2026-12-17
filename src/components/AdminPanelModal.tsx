@@ -11,6 +11,8 @@ import {
   CheckCircle2,
   Clock,
   CreditCard,
+  Database,
+  Download,
   Eye,
   EyeOff,
   FileText,
@@ -30,6 +32,7 @@ import {
   Plus,
   Printer,
   QrCode,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -45,11 +48,13 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_ESTIMATED_DELIVERY_TIME,
+  DEFAULT_FEATURED_PRODUCTS_LIMIT,
   DEFAULT_LOYALTY_TIERS,
   ORDER_STATUS_STEPS,
   getCategoryAttributeFields,
   getProductColors,
   getProductImages,
+  normalizeFeaturedProductsLimit,
   normalizePincode,
   type CategoryTaxonomy,
   type Customer,
@@ -143,6 +148,18 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [settingsMsg, setSettingsMsg] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
   const [newAdminPin, setNewAdminPin] = useState('');
+  const [backupLoading, setBackupLoading] = useState(false);
+  const [restoreLoading, setRestoreLoading] = useState(false);
+  const [backupMsg, setBackupMsg] = useState('');
+  const [backupError, setBackupError] = useState('');
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
+  const [featuredLimitInput, setFeaturedLimitInput] = useState(
+    String(
+      settings.featuredProductsLimit ?? DEFAULT_FEATURED_PRODUCTS_LIMIT,
+    ),
+  );
+  const [savingFeaturedLimit, setSavingFeaturedLimit] = useState(false);
+  const [featuredLimitMsg, setFeaturedLimitMsg] = useState('');
 
   // --- TAB 2: Card & Wallet Controller ---
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -172,6 +189,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [confirmDialog, setConfirmDialog] = useState<{
     heading?: string;
     confirmLabel?: string;
+    busyLabel?: string;
+    tone?: 'danger' | 'warning';
     title: string;
     detail: string;
     onConfirm: () => Promise<void>;
@@ -275,6 +294,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     if (settings.loyaltyTiers && settings.loyaltyTiers.length > 0) {
       setLoyaltyTiers(settings.loyaltyTiers);
     }
+    setFeaturedLimitInput(
+      String(
+        normalizeFeaturedProductsLimit(settings.featuredProductsLimit),
+      ),
+    );
   }, [settings]);
 
   useEffect(() => {
@@ -728,9 +752,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     setProductMsg('');
     try {
       const compressed = await compressImageFiles(files, remainingSlots, {
-        maxDimension: 1000,
-        quality: 0.8,
-        maxBytes: 420_000,
+        maxDimension: 800,
+        quality: 0.72,
+        maxBytes: 120_000,
       });
       if (compressed.length > 0) {
         setProductImages((prev) => [...prev, ...compressed].slice(0, 5));
@@ -1365,6 +1389,179 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     setSettingsMsg('Admin PIN updated securely.');
   };
 
+  const handleDownloadBackup = async () => {
+    if (!adminToken) return;
+    setBackupLoading(true);
+    setBackupMsg('');
+    setBackupError('');
+    try {
+      const res = await fetch('/api/admin/backup', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+        },
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBackupError(data.error || 'Could not generate store backup.');
+        return;
+      }
+
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const filename = `ravi-mobile-backup-${dateStr}.json`;
+      const jsonBlob = new Blob([JSON.stringify(data, null, 2)], {
+        type: 'application/json',
+      });
+      const objectUrl = URL.createObjectURL(jsonBlob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+
+      const counts = data.counts || {};
+      setBackupMsg(
+        `Backup downloaded (${filename}): ${counts.products ?? 0} Products, ${counts.orders ?? 0} Orders, ${counts.customers ?? 0} Customers/Cards, ${counts.product_reviews ?? 0} Reviews & Store Settings.`,
+      );
+    } catch {
+      setBackupError('Network error while downloading store backup.');
+    } finally {
+      setBackupLoading(false);
+    }
+  };
+
+  const handleRestoreFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setBackupMsg('');
+    setBackupError('');
+
+    let parsed: Record<string, unknown>;
+    try {
+      const text = await file.text();
+      const raw = JSON.parse(text);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        setBackupError('Invalid JSON backup file: expected a store backup object.');
+        return;
+      }
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      setBackupError('Could not read file. Please upload a valid .json backup file.');
+      return;
+    }
+
+    const pCount = Array.isArray(parsed.products) ? parsed.products.length : 0;
+    const oCount = Array.isArray(parsed.orders) ? parsed.orders.length : 0;
+    const cCount = Array.isArray(parsed.customers)
+      ? parsed.customers.length
+      : Array.isArray(parsed.cards)
+        ? parsed.cards.length
+        : 0;
+    const rCount = Array.isArray(parsed.product_reviews)
+      ? parsed.product_reviews.length
+      : Array.isArray(parsed.reviews)
+        ? parsed.reviews.length
+        : 0;
+    const hasSettingsInFile = Boolean(
+      parsed.store_settings || parsed.settings || parsed.banners,
+    );
+
+    if (pCount === 0 && oCount === 0 && cCount === 0 && rCount === 0 && !hasSettingsInFile) {
+      setBackupError(
+        'This JSON file does not appear to contain any Ravi Mobile & Electronic store data.',
+      );
+      return;
+    }
+
+    setConfirmDialog({
+      heading: 'Restore Store from Backup?',
+      title: `${file.name} (${pCount} Products, ${oCount} Orders, ${cCount} Cards, ${rCount} Reviews)`,
+      detail:
+        'Warning: Matching products, orders, customer QR cards, reviews, delivery PINs, banners, and store settings in Supabase will be restored/updated from this file. Consider downloading a fresh backup first.',
+      confirmLabel: 'Yes, Restore Backup',
+      busyLabel: 'Restoring...',
+      tone: 'warning',
+      onConfirm: async () => {
+        setRestoreLoading(true);
+        setBackupError('');
+        try {
+          const res = await fetch('/api/admin/restore', {
+            method: 'POST',
+            headers: authHeaders(),
+            body: JSON.stringify(parsed),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            setBackupError(data.error || 'Failed to restore store backup.');
+            return;
+          }
+          if (data.settings) {
+            onSettingsUpdated(data.settings);
+            void syncPwaAppIcons(data.settings?.logoUrl);
+          }
+          if (data.categoryTaxonomy) {
+            onTaxonomyUpdated(data.categoryTaxonomy);
+          }
+          await onRefreshData();
+          if (adminToken) {
+            void fetchAnalytics(analyticsRange, adminToken);
+            void fetchCustomers(cardSearch, adminToken);
+          }
+
+          const r = data.restored || {};
+          setBackupMsg(
+            `Store restored cleanly from ${file.name}! (${r.products ?? 0} Products, ${r.orders ?? 0} Orders, ${r.customers ?? 0} Cards/Customers, ${r.product_reviews ?? 0} Reviews${r.settingsRestored ? ', Settings & Banners' : ''}).`,
+          );
+        } catch {
+          setBackupError('Network error while restoring backup.');
+        } finally {
+          setRestoreLoading(false);
+        }
+      },
+    });
+  };
+
+  const handleSaveFeaturedLimit = async (
+    e?: React.FormEvent,
+    overrideValue?: number,
+  ) => {
+    if (e) e.preventDefault();
+    const limitValue = normalizeFeaturedProductsLimit(
+      overrideValue ?? featuredLimitInput,
+    );
+    setFeaturedLimitInput(String(limitValue));
+    setSavingFeaturedLimit(true);
+    setFeaturedLimitMsg('');
+    try {
+      const res = await fetch('/api/admin/settings', {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify({ featuredProductsLimit: limitValue }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeaturedLimitMsg(
+          data.error || 'Could not update Featured Store Arrivals display limit.',
+        );
+        return;
+      }
+      onSettingsUpdated(data.settings);
+      setFeaturedLimitMsg(
+        `Saved! Home screen "Featured Store Arrivals" now shows up to ${limitValue} products.`,
+      );
+    } catch {
+      setFeaturedLimitMsg('Network error saving display limit.');
+    } finally {
+      setSavingFeaturedLimit(false);
+    }
+  };
+
   const currentSubcategories =
     categoryTaxonomy.find((c) => c.category === category)?.subcategories ?? [];
   const smartFields = getCategoryAttributeFields(category);
@@ -1847,6 +2044,154 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                         </p>
                       )}
                     </form>
+                  </div>
+
+                  {/* Featured Store Arrivals Display Limit Controller */}
+                  <form
+                    onSubmit={(e) => void handleSaveFeaturedLimit(e)}
+                    className="p-5 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="featured-limit-input"
+                          className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2"
+                        >
+                          <Layers className="w-4 h-4 text-rose-600" />
+                          <span>Featured Store Arrivals Display Limit</span>
+                        </label>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Control how many products appear on the customer Home screen before the &quot;View All&quot; catalog button (Default: 12, max 500).
+                        </p>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-full bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold tabular-nums shrink-0">
+                        Active: {normalizeFeaturedProductsLimit(settings.featuredProductsLimit)} products
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {[6, 12, 20, 50, 100].map((preset) => {
+                        const isSelected =
+                          Number(featuredLimitInput) === preset;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            disabled={savingFeaturedLimit}
+                            onClick={() => void handleSaveFeaturedLimit(undefined, preset)}
+                            className={`h-9 px-3.5 rounded-xl text-xs font-bold border transition-colors tabular-nums ${
+                              isSelected
+                                ? 'bg-rose-600 border-rose-600 text-white shadow-xs'
+                                : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-rose-500'
+                            }`}
+                          >
+                            {preset} Products
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <input
+                        id="featured-limit-input"
+                        type="number"
+                        min={1}
+                        max={500}
+                        required
+                        value={featuredLimitInput}
+                        onChange={(e) => setFeaturedLimitInput(e.target.value)}
+                        placeholder="Enter limit (e.g. 12)"
+                        className="w-36 h-10 px-3 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-mono font-bold text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="submit"
+                        disabled={savingFeaturedLimit}
+                        className="min-h-[40px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-rose-600 dark:hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold transition-colors"
+                      >
+                        {savingFeaturedLimit
+                          ? 'Saving Limit...'
+                          : 'Save Display Limit'}
+                      </button>
+                    </div>
+
+                    {featuredLimitMsg && (
+                      <p
+                        className={`text-xs font-semibold ${
+                          /error|could not/i.test(featuredLimitMsg)
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        {featuredLimitMsg}
+                      </p>
+                    )}
+                  </form>
+
+                  {/* 1-Click Full Store Backup (.json) & Emergency Recovery */}
+                  <div className="p-5 rounded-3xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <h3 className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                          <Database className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+                          <span>1-Click Full Store Backup &amp; Restore</span>
+                        </h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Download a complete timestamped backup of all products, orders, customer QR cards, reviews, banners, delivery PINs &amp; store settings — or recover from a saved JSON file.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        disabled={backupLoading || restoreLoading}
+                        onClick={() => void handleDownloadBackup()}
+                        className="min-h-[42px] px-4 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-2 shadow-xs transition-colors"
+                      >
+                        <Download className="w-4 h-4 shrink-0" />
+                        <span>
+                          {backupLoading
+                            ? 'Preparing Backup...'
+                            : 'Download Store Backup (.json)'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={backupLoading || restoreLoading}
+                        onClick={() => restoreInputRef.current?.click()}
+                        className="min-h-[42px] px-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/70 disabled:opacity-60 text-xs sm:text-sm font-bold inline-flex items-center gap-2 transition-colors"
+                      >
+                        <RotateCcw className="w-4 h-4 shrink-0" />
+                        <span>
+                          {restoreLoading
+                            ? 'Restoring Backup...'
+                            : 'Restore from Backup (.json)'}
+                        </span>
+                      </button>
+
+                      <input
+                        ref={restoreInputRef}
+                        type="file"
+                        accept=".json,application/json"
+                        onChange={(e) => void handleRestoreFileChange(e)}
+                        className="hidden"
+                      />
+                    </div>
+
+                    {backupMsg && (
+                      <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold text-emerald-700 dark:text-emerald-300 flex items-start gap-2">
+                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{backupMsg}</span>
+                      </div>
+                    )}
+
+                    {backupError && (
+                      <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{backupError}</span>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -2994,6 +3339,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                             '/src/assets/images/hero_electronics_store_1797186275158.jpg'
                           }
                           alt="Hero Banner Preview"
+                          loading="lazy"
+                          decoding="async"
                           referrerPolicy="no-referrer"
                           className="w-36 h-20 rounded-xl object-cover border border-slate-200 dark:border-slate-700"
                         />
@@ -3436,6 +3783,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                               <img
                                 src={imgSrc}
                                 alt={`Product angle ${idx + 1}`}
+                                loading="lazy"
+                                decoding="async"
                                 className="w-full h-full object-contain"
                               />
                             </div>
@@ -3879,19 +4228,29 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
           role="alertdialog"
           aria-modal="true"
-          aria-label="Confirm Deletion"
+          aria-label={confirmDialog.heading || 'Confirm Action'}
         >
           <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl space-y-4">
             <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 flex items-center justify-center shrink-0">
-                <Trash2 className="w-5 h-5" />
+              <div
+                className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
+                  confirmDialog.tone === 'warning'
+                    ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-600'
+                    : 'bg-rose-100 dark:bg-rose-950/60 text-rose-600'
+                }`}
+              >
+                {confirmDialog.tone === 'warning' ? (
+                  <AlertTriangle className="w-5 h-5" />
+                ) : (
+                  <Trash2 className="w-5 h-5" />
+                )}
               </div>
-              <div className="space-y-1">
+              <div className="space-y-1 min-w-0">
                 <h4 className="font-display text-base font-bold text-slate-900 dark:text-white">
                   {confirmDialog.heading ||
                     'Are you sure you want to delete this?'}
                 </h4>
-                <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                <div className="text-xs font-semibold text-slate-700 dark:text-slate-200 break-words">
                   {confirmDialog.title}
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -3921,12 +4280,20 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     setConfirmBusy(false);
                   }
                 }}
-                className="h-10 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                className={`h-10 px-4 rounded-xl disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 ${
+                  confirmDialog.tone === 'warning'
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-rose-600 hover:bg-rose-700'
+                }`}
               >
-                <Trash2 className="w-3.5 h-3.5" />
+                {confirmDialog.tone === 'warning' ? (
+                  <RotateCcw className="w-3.5 h-3.5" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
                 <span>
                   {confirmBusy
-                    ? 'Deleting...'
+                    ? confirmDialog.busyLabel || 'Deleting...'
                     : confirmDialog.confirmLabel || 'Yes, Delete'}
                 </span>
               </button>

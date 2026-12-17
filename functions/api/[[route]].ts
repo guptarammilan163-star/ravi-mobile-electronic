@@ -13,7 +13,9 @@ import {
   getLoyaltyTierInfo,
   mergeDeliveryPincodeCodes,
   mergeWithDefaultServicePincodes,
+  normalizeFeaturedProductsLimit,
   normalizePincode,
+  toLightweightProduct,
   type CategoryTaxonomy,
   type Customer,
   type LoyaltyTierConfig,
@@ -45,6 +47,10 @@ import {
   type ProductExtraMeta,
   type StoreSettingsMetaJson,
 } from '../../src/lib/supabase-mappers.ts';
+import {
+  buildBackupSnapshot,
+  validateAndNormalizeBackupPayload,
+} from '../../src/lib/backup-utils.ts';
 
 export interface CloudflareEnv {
   SUPABASE_URL?: string;
@@ -602,6 +608,9 @@ function buildMetaJson(db: EdgeStoreState): StoreSettingsMetaJson {
       db.pincodes,
       db.settings.deliveryPincodes,
     ),
+    featuredProductsLimit: normalizeFeaturedProductsLimit(
+      db.settings.featuredProductsLimit,
+    ),
     defaultPincodesSeeded: true,
     adminPinHash: db.adminPinHash,
     adminLockout: db.adminLockout,
@@ -831,6 +840,198 @@ async function loadEdgeStore(env: CloudflareEnv): Promise<EdgeStoreState> {
   }
 
   return db;
+}
+
+/**
+ * Ultra-fast Edge bootstrapper for customer initial storefront load:
+ * Queries ONLY the 4 public catalog tables in parallel (skipping customers, orders,
+ * and heavy review photo blobs) and strips secondary product gallery images.
+ */
+async function loadEdgeStorefront(env: CloudflareEnv): Promise<{
+  settings: StoreSettings;
+  categoryTaxonomy: CategoryTaxonomy[];
+  products: Product[];
+  pincodes: ServicePincode[];
+  reviewSummaries: Record<string, ProductRatingSummary>;
+}> {
+  const sb = getSupabaseClient(env);
+  const supabaseHost = getSupabaseHostname(env);
+  const [settingsRes, prodRes, pinRes, revRes] = await Promise.all([
+    sb.from('store_settings').select('*').eq('id', 1).maybeSingle(),
+    sb.from('products').select('*').order('created_at', { ascending: false }),
+    sb.from('service_pincodes').select('*').order('pincode', { ascending: true }),
+    sb
+      .from('product_reviews')
+      .select('id, product_id, customer_name, rating, comment, verified_buyer, created_at')
+      .order('created_at', { ascending: false }),
+  ]);
+
+  if (settingsRes.error) {
+    throwSupabaseError('Supabase read store_settings', settingsRes.error, supabaseHost);
+  }
+  if (prodRes.error) {
+    throwSupabaseError('Supabase read products', prodRes.error, supabaseHost);
+  }
+  if (pinRes.error) {
+    throwSupabaseError('Supabase read service_pincodes', pinRes.error, supabaseHost);
+  }
+  if (revRes.error && !isMissingReviewsTableError(revRes.error)) {
+    throwSupabaseError('Supabase read product_reviews', revRes.error, supabaseHost);
+  }
+
+  const { settings, meta } = mapSettingsRow(
+    (settingsRes.data as Record<string, unknown> | null) ?? undefined,
+  );
+  const productExtras: Record<string, ProductExtraMeta> = {
+    ...(meta.productExtras ?? {}),
+  };
+
+  const reviewsFromTable =
+    !revRes.error && Array.isArray(revRes.data)
+      ? (revRes.data as Record<string, unknown>[]).map(mapProductReviewRow)
+      : [];
+  const reviews =
+    reviewsFromTable.length > 0
+      ? reviewsFromTable
+      : Array.isArray(meta.productReviews)
+        ? meta.productReviews
+        : [];
+
+  const productRows = (prodRes.data ?? []) as Record<string, unknown>[];
+  if (productRows.length === 0 || (pinRes.data ?? []).length === 0 || !meta.defaultPincodesSeeded) {
+    const full = await loadEdgeStore(env);
+    const reviewSummaries: Record<string, ProductRatingSummary> = {};
+    for (const p of full.products) {
+      const prodReviews = full.reviews.filter((r) => r.productId === p.id);
+      if (prodReviews.length > 0) {
+        reviewSummaries[p.id] = computeProductRatingSummary(prodReviews);
+      }
+    }
+    return {
+      settings: full.settings,
+      categoryTaxonomy: full.categoryTaxonomy,
+      products: full.products.map(toLightweightProduct),
+      pincodes: full.pincodes,
+      reviewSummaries,
+    };
+  }
+
+  const products = productRows.map((r) =>
+    toLightweightProduct(mapProductRow(r, productExtras[String(r.id)])),
+  );
+  const rawPincodes = ((pinRes.data ?? []) as Record<string, unknown>[]).map(
+    mapPincodeRow,
+  );
+  const pincodes = mergeWithDefaultServicePincodes(
+    rawPincodes,
+    settings.deliveryPincodes,
+  );
+  settings.deliveryPincodes = mergeDeliveryPincodeCodes(
+    pincodes,
+    settings.deliveryPincodes,
+  );
+
+  const mergedTaxonomy: CategoryTaxonomy[] = DEFAULT_CATEGORY_TAXONOMY.map(
+    (defCat) => {
+      const existing = meta.categoryTaxonomy?.find(
+        (c) => c.category === defCat.category,
+      );
+      if (!existing) {
+        return {
+          category: defCat.category,
+          subcategories: [...defCat.subcategories],
+        };
+      }
+      const mergedSubs = [...existing.subcategories];
+      for (const sub of defCat.subcategories) {
+        if (!mergedSubs.includes(sub)) mergedSubs.push(sub);
+      }
+      return { category: defCat.category, subcategories: mergedSubs };
+    },
+  );
+
+  const reviewSummaries: Record<string, ProductRatingSummary> = {};
+  for (const p of products) {
+    const prodReviews = reviews.filter((r) => r.productId === p.id);
+    if (prodReviews.length > 0) {
+      reviewSummaries[p.id] = computeProductRatingSummary(prodReviews);
+    }
+  }
+
+  return {
+    settings,
+    categoryTaxonomy: mergedTaxonomy,
+    products,
+    pincodes,
+    reviewSummaries,
+  };
+}
+
+async function loadEdgeProductDetail(
+  env: CloudflareEnv,
+  productId: string,
+): Promise<{
+  product: Product | null;
+  reviews: ProductReview[];
+  summary: ProductRatingSummary;
+}> {
+  const sb = getSupabaseClient(env);
+  const supabaseHost = getSupabaseHostname(env);
+  const [prodRes, settingsRes, revRes] = await Promise.all([
+    sb.from('products').select('*').eq('id', productId).maybeSingle(),
+    sb.from('store_settings').select('repairing_items').eq('id', 1).maybeSingle(),
+    sb
+      .from('product_reviews')
+      .select('*')
+      .eq('product_id', productId)
+      .order('created_at', { ascending: false }),
+  ]);
+
+  if (prodRes.error) {
+    throwSupabaseError('Supabase read product', prodRes.error, supabaseHost);
+  }
+  if (settingsRes.error) {
+    throwSupabaseError('Supabase read settings meta', settingsRes.error, supabaseHost);
+  }
+  if (revRes.error && !isMissingReviewsTableError(revRes.error)) {
+    throwSupabaseError('Supabase read product_reviews', revRes.error, supabaseHost);
+  }
+
+  if (!prodRes.data) {
+    return {
+      product: null,
+      reviews: [],
+      summary: computeProductRatingSummary([]),
+    };
+  }
+
+  const { meta } = mapSettingsRow(
+    (settingsRes.data as Record<string, unknown> | null) ?? undefined,
+  );
+  const productExtras = meta.productExtras ?? {};
+  const product = mapProductRow(
+    prodRes.data as Record<string, unknown>,
+    productExtras[productId],
+  );
+
+  const reviewsFromTable =
+    !revRes.error && Array.isArray(revRes.data)
+      ? (revRes.data as Record<string, unknown>[]).map(mapProductReviewRow)
+      : [];
+  const fallbackReviews = Array.isArray(meta.productReviews)
+    ? meta.productReviews.filter((r) => r.productId === productId)
+    : [];
+  const reviews = (
+    reviewsFromTable.length > 0 ? reviewsFromTable : fallbackReviews
+  ).sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+  );
+
+  return {
+    product,
+    reviews,
+    summary: computeProductRatingSummary(reviews),
+  };
 }
 
 function buildOrderItemsJsonb(order: Order) {
@@ -1503,11 +1704,33 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
 
     // 2. Store Settings & Taxonomy
     if (method === 'GET' && pathname === '/api/settings') {
-      const db = await loadEdgeStore(env);
+      const data = await loadEdgeStorefront(env);
       return jsonResponse({
-        settings: db.settings,
-        categoryTaxonomy: db.categoryTaxonomy,
+        settings: data.settings,
+        categoryTaxonomy: data.categoryTaxonomy,
       });
+    }
+
+    // 2a. Single-Call Fast Storefront Bootstrap
+    if (method === 'GET' && pathname === '/api/storefront') {
+      const data = await loadEdgeStorefront(env);
+      return new Response(
+        JSON.stringify({
+          settings: data.settings,
+          categoryTaxonomy: data.categoryTaxonomy,
+          products: data.products,
+          reviewSummaries: data.reviewSummaries,
+          pincodes: data.pincodes,
+          deliveryPincodes: data.settings.deliveryPincodes ?? [],
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'public, max-age=15, stale-while-revalidate=60',
+          },
+        },
+      );
     }
 
     // 2b. Dynamic PWA Icon & Manifest (uses uploaded store logo or static fallback)
@@ -1515,8 +1738,8 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       const sizeParam = url.searchParams.get('size') || '512';
       let logoUrl = '';
       try {
-        const db = await loadEdgeStore(env);
-        logoUrl = (db.settings.logoUrl || '').trim();
+        const data = await loadEdgeStorefront(env);
+        logoUrl = (data.settings.logoUrl || '').trim();
       } catch {
         logoUrl = '';
       }
@@ -1574,8 +1797,8 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     if (method === 'GET' && pathname === '/api/manifest.json') {
       let logoUrl = '';
       try {
-        const db = await loadEdgeStore(env);
-        logoUrl = (db.settings.logoUrl || '').trim();
+        const data = await loadEdgeStorefront(env);
+        logoUrl = (data.settings.logoUrl || '').trim();
       } catch {
         logoUrl = '';
       }
@@ -1661,8 +1884,18 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       );
     }
 
-    // 3. Public Products & Product Reviews
+    // 3. Public Products, Single Product Lazy Detail & Product Reviews
     if (method === 'GET' && pathname === '/api/products') {
+      const light =
+        url.searchParams.get('light') === '1' ||
+        url.searchParams.get('light') === 'true';
+      if (light) {
+        const data = await loadEdgeStorefront(env);
+        return jsonResponse({
+          products: data.products,
+          reviewSummaries: data.reviewSummaries,
+        });
+      }
       const db = await loadEdgeStore(env);
       const reviewSummaries: Record<string, ProductRatingSummary> = {};
       for (const p of db.products) {
@@ -1672,6 +1905,77 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         }
       }
       return jsonResponse({ products: db.products, reviewSummaries });
+    }
+
+    if (
+      method === 'GET' &&
+      pathname.startsWith('/api/products/') &&
+      pathname.endsWith('/image')
+    ) {
+      const rawPid = pathname.slice(
+        '/api/products/'.length,
+        pathname.length - '/image'.length,
+      );
+      const productId = decodeURIComponent(rawPid || '').trim();
+      if (productId && !productId.includes('/')) {
+        const detail = await loadEdgeProductDetail(env, productId);
+        if (!detail.product) {
+          return new Response(null, { status: 404 });
+        }
+        const img = (
+          detail.product.images?.[0] ||
+          detail.product.imageUrl ||
+          ''
+        ).trim();
+        const dataMatch =
+          /^data:(image\/(?:png|jpeg|jpg|webp|svg\+xml));base64,([A-Za-z0-9+/=\s]+)$/i.exec(
+            img,
+          );
+        if (dataMatch) {
+          const rawMime = dataMatch[1].toLowerCase();
+          const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+          const cleanB64 = dataMatch[2].replace(/\s+/g, '');
+          const binary = atob(cleanB64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+          return new Response(bytes, {
+            status: 200,
+            headers: {
+              'Content-Type': mimeType,
+              'Cache-Control': 'public, max-age=3600, stale-while-revalidate=86400',
+            },
+          });
+        }
+        if (img.startsWith('https://') || img.startsWith('http://')) {
+          return Response.redirect(img, 302);
+        }
+      }
+      return new Response(null, { status: 404 });
+    }
+
+    if (
+      method === 'GET' &&
+      pathname.startsWith('/api/products/') &&
+      !pathname.endsWith('/reviews') &&
+      !pathname.endsWith('/image')
+    ) {
+      const rawPid = pathname.slice('/api/products/'.length);
+      const productId = decodeURIComponent(rawPid || '').trim();
+      if (productId && !productId.includes('/')) {
+        const detail = await loadEdgeProductDetail(env, productId);
+        if (!detail.product) {
+          return jsonResponse({ error: 'Product not found.' }, 404);
+        }
+        return new Response(JSON.stringify(detail), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'public, max-age=10, stale-while-revalidate=30',
+          },
+        });
+      }
     }
 
     if (
@@ -1785,20 +2089,20 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
 
     // 4. Public Pincodes & Pincode Check
     if (method === 'GET' && pathname === '/api/pincodes') {
-      const db = await loadEdgeStore(env);
+      const data = await loadEdgeStorefront(env);
       return jsonResponse({
-        pincodes: db.pincodes,
-        deliveryPincodes: db.settings.deliveryPincodes ?? [],
+        pincodes: data.pincodes,
+        deliveryPincodes: data.settings.deliveryPincodes ?? [],
       });
     }
 
     if (method === 'GET' && pathname === '/api/pincodes/check') {
       const pin = normalizePincode(url.searchParams.get('pincode'));
-      const db = await loadEdgeStore(env);
+      const data = await loadEdgeStorefront(env);
       const matched = findServiceablePincode(
         pin,
-        db.pincodes,
-        db.settings.deliveryPincodes,
+        data.pincodes,
+        data.settings.deliveryPincodes,
       );
       if (!matched) {
         return jsonResponse({
@@ -2809,6 +3113,11 @@ Guidelines:
         db.settings.referralRewardFriend = Math.max(
           0,
           Math.round(Number(body.referralRewardFriend) || 0),
+        );
+      }
+      if (body.featuredProductsLimit !== undefined) {
+        db.settings.featuredProductsLimit = normalizeFeaturedProductsLimit(
+          body.featuredProductsLimit,
         );
       }
       if (Array.isArray(body.loyaltyTiers)) {
@@ -4095,6 +4404,247 @@ Return JSON:
           finalPayable,
           earnedPoints,
         },
+      });
+    }
+
+    // 23. Admin 1-Click Full Store Backup (.json)
+    if (method === 'GET' && pathname === '/api/admin/backup') {
+      const db = await loadEdgeStore(env);
+      const snapshot = buildBackupSnapshot({
+        settings: db.settings,
+        categoryTaxonomy: db.categoryTaxonomy,
+        products: db.products,
+        pincodes: db.pincodes,
+        customers: db.customers,
+        orders: db.orders,
+        reviews: db.reviews,
+        offlineSales: db.offlineSales,
+        nextCustomerNumber: db.nextCustomerNumber,
+        nextOrderNumber: db.nextOrderNumber,
+      });
+      const dateStr = new Date().toISOString().slice(0, 10);
+      return new Response(JSON.stringify(snapshot, null, 2), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="ravi-mobile-backup-${dateStr}.json"`,
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    // 24. Admin Emergency Store Backup Restore
+    if (method === 'POST' && pathname === '/api/admin/restore') {
+      const rawBody = await readJsonBody(request);
+      let backup;
+      try {
+        backup = validateAndNormalizeBackupPayload(rawBody);
+      } catch (err) {
+        return jsonResponse(
+          {
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Invalid backup JSON file.',
+          },
+          400,
+        );
+      }
+
+      const sb = getSupabaseClient(env);
+      const db = await loadEdgeStore(env);
+
+      if (backup.hasProducts && backup.products.length > 0) {
+        for (const p of backup.products) {
+          db.productExtras[p.id] = {
+            attributes: p.attributes,
+            featuredPriority: p.featuredPriority,
+            images: p.images,
+            colors: p.colors,
+          };
+        }
+        const productRows = backup.products.map((p) => ({
+          id: p.id,
+          name: p.title,
+          category: p.category,
+          sub_category: p.subcategory,
+          description: p.description,
+          specs: p.specs,
+          mrp: p.mrp,
+          sale_price: p.price,
+          qr_discount_percent: p.qrDiscountPercent,
+          image_url: p.imageUrl,
+          in_stock: p.inStock,
+          is_featured: Boolean(p.isFeatured),
+          created_at: p.createdAt,
+        }));
+        for (let i = 0; i < productRows.length; i += 10) {
+          const chunk = productRows.slice(i, i + 10);
+          const { error } = await sb
+            .from('products')
+            .upsert(chunk, { onConflict: 'id' });
+          if (error) throw error;
+        }
+      }
+
+      if (backup.hasPincodes && backup.pincodes.length > 0) {
+        const { data: existingPinsData } = await sb
+          .from('service_pincodes')
+          .select('id, pincode');
+        const existingPinByCode = new Map<string, string>();
+        for (const row of (existingPinsData ?? []) as Array<{
+          id?: string;
+          pincode?: string;
+        }>) {
+          if (row.pincode && row.id) {
+            existingPinByCode.set(normalizePincode(row.pincode), row.id);
+          }
+        }
+        const pinRows = backup.pincodes.map((pin) => ({
+          id: existingPinByCode.get(pin.pincode) || pin.id,
+          pincode: pin.pincode,
+          area_name: pin.villageName,
+          district: pin.district,
+          delivery_charge: pin.deliveryCharge,
+          is_active: pin.isActive,
+        }));
+        const { error } = await sb
+          .from('service_pincodes')
+          .upsert(pinRows, { onConflict: 'id' });
+        if (error) throw error;
+      }
+
+      if (backup.hasCustomers && backup.customers.length > 0) {
+        const custRows = backup.customers.map((c) => {
+          const existingExtra = db.customerExtras[c.id];
+          db.customerExtras[c.id] = {
+            qrId: c.qrId,
+            points: c.points,
+            totalSavings: c.totalSavings,
+            ...(c.username ? { username: c.username } : {}),
+            ...(c.address ? { address: c.address } : {}),
+            ...(existingExtra?.passwordHash
+              ? { passwordHash: existingExtra.passwordHash }
+              : {}),
+          };
+          return {
+            id: c.id,
+            name: c.name,
+            phone: c.mobile,
+            unique_qr_id: c.qrId,
+            referral_code: c.referralCode,
+            referred_by: c.referredBy ?? null,
+            wallet_balance: c.walletBalance,
+            custom_discount_percent: c.tierPercent,
+            total_visits: c.visitsCount,
+            is_blocked: c.isActive === false,
+            created_at: c.createdAt,
+          };
+        });
+        for (let i = 0; i < custRows.length; i += 25) {
+          const chunk = custRows.slice(i, i + 25);
+          const { error } = await sb
+            .from('customers')
+            .upsert(chunk, { onConflict: 'id' });
+          if (error) throw error;
+        }
+      }
+
+      if (backup.hasOrders && backup.orders.length > 0) {
+        const ordRows = backup.orders.map((o) => ({
+          id: o.id,
+          bill_number: o.orderNumber,
+          customer_name: o.customerName,
+          customer_phone: o.mobile,
+          address: o.address,
+          pincode: o.pincode,
+          items: buildOrderItemsJsonb(o),
+          delivery_charge: o.deliveryCharge,
+          discount_applied: computeOrderDiscountApplied(o),
+          qr_id_used: o.qrCodeUsed ?? null,
+          total_amount: o.totalAmount,
+          status: o.status,
+          created_at: o.createdAt,
+        }));
+        for (let i = 0; i < ordRows.length; i += 25) {
+          const chunk = ordRows.slice(i, i + 25);
+          const { error } = await sb
+            .from('orders')
+            .upsert(chunk, { onConflict: 'id' });
+          if (error) throw error;
+        }
+      }
+
+      if (backup.hasReviews && backup.reviews.length > 0) {
+        const revRows = backup.reviews.map((r) => ({
+          id: r.id,
+          product_id: r.productId,
+          customer_id: r.customerId ?? null,
+          customer_name: r.customerName,
+          customer_mobile: r.customerMobile ?? null,
+          rating: r.rating,
+          comment: r.comment,
+          photos: r.photos ?? [],
+          verified_buyer: Boolean(r.verifiedBuyer),
+          created_at: r.createdAt,
+        }));
+        for (let i = 0; i < revRows.length; i += 25) {
+          const chunk = revRows.slice(i, i + 25);
+          const { error } = await sb
+            .from('product_reviews')
+            .upsert(chunk, { onConflict: 'id' });
+          if (error && !isMissingReviewsTableError(error)) {
+            throw error;
+          }
+        }
+        const mergedReviews = [...backup.reviews];
+        for (const r of db.reviews) {
+          if (!mergedReviews.some((mr) => mr.id === r.id)) {
+            mergedReviews.push(r);
+          }
+        }
+        db.reviews = mergedReviews;
+      }
+
+      if (backup.hasSettings && backup.settings) {
+        db.settings = {
+          ...db.settings,
+          ...backup.settings,
+        };
+      }
+      if (backup.categoryTaxonomy) {
+        db.categoryTaxonomy = backup.categoryTaxonomy;
+      }
+      if (backup.offlineSales) {
+        db.offlineSales = backup.offlineSales;
+      }
+      if (backup.nextCustomerNumber) {
+        db.nextCustomerNumber = Math.max(
+          db.nextCustomerNumber,
+          backup.nextCustomerNumber,
+        );
+      }
+      if (backup.nextOrderNumber) {
+        db.nextOrderNumber = Math.max(
+          db.nextOrderNumber,
+          backup.nextOrderNumber,
+        );
+      }
+
+      await saveEdgeSettings(env, db);
+
+      return jsonResponse({
+        ok: true,
+        restored: {
+          products: backup.products.length,
+          orders: backup.orders.length,
+          customers: backup.customers.length,
+          product_reviews: backup.reviews.length,
+          service_pincodes: backup.pincodes.length,
+          settingsRestored: backup.hasSettings,
+        },
+        settings: db.settings,
+        categoryTaxonomy: db.categoryTaxonomy,
       });
     }
 

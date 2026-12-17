@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BadgePercent,
   Camera,
@@ -31,18 +31,24 @@ import {
   type ServicePincodeRule,
 } from '../types.ts';
 import { DeliveryPincodeChecker } from './DeliveryPincodeChecker.tsx';
+import { ProductCard } from './ProductCard.tsx';
 import { ProductVisual } from './ProductVisual.tsx';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 
 interface ProductDetailModalProps {
   product: Product | null;
+  allProducts?: Product[];
   pincodes: ServicePincode[];
   deliveryPincodes?: Array<string | ServicePincodeRule>;
   isWishlisted: boolean;
+  wishlistIds?: string[];
+  cartQuantities?: Record<string, number>;
+  reviewSummaries?: Record<string, ProductRatingSummary>;
   customer?: Customer | null;
   initialSummary?: ProductRatingSummary;
   initialShowReviewForm?: boolean;
   onClose: () => void;
+  onSelectProduct?: (product: Product) => void;
   onToggleWishlist: (id: string) => void;
   onAddToCart: (product: Product, selectedColor?: string) => void;
   onBuyNow: (product: Product, selectedColor?: string) => void;
@@ -91,13 +97,18 @@ function resolveColorDotClass(colorName: string): string {
 
 export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   product,
+  allProducts = [],
   pincodes,
   deliveryPincodes,
   isWishlisted,
+  wishlistIds = [],
+  cartQuantities = {},
+  reviewSummaries,
   customer,
   initialSummary,
   initialShowReviewForm = false,
   onClose,
+  onSelectProduct,
   onToggleWishlist,
   onAddToCart,
   onBuyNow,
@@ -105,6 +116,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   onReviewSubmitted,
 }) => {
   const [copiedShare, setCopiedShare] = useState(false);
+  const [detailedProduct, setDetailedProduct] = useState<Product | null>(product);
   const [activeImgIdx, setActiveImgIdx] = useState(0);
   const [selectedColor, setSelectedColor] = useState('');
   const [addedFeedback, setAddedFeedback] = useState(false);
@@ -127,11 +139,51 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   const [lightboxPhoto, setLightboxPhoto] = useState<string | null>(null);
 
   const touchStartXRef = useRef<number | null>(null);
+  const productSwipeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const reviewsSectionRef = useRef<HTMLElement | null>(null);
   const reviewPhotoInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Reset gallery, selected color & fetch reviews when product opens/changes
+  const sameCategoryProducts = useMemo(() => {
+    if (!product) return [];
+    const list = allProducts.filter((p) => p.category === product.category);
+    return list.some((p) => p.id === product.id) ? list : [product, ...list];
+  }, [allProducts, product]);
+
+  const currentCatIndex = product
+    ? sameCategoryProducts.findIndex((p) => p.id === product.id)
+    : -1;
+
+  const canSwitchCategoryProduct =
+    sameCategoryProducts.length > 1 && Boolean(onSelectProduct);
+
+  const prevCategoryProduct =
+    canSwitchCategoryProduct && currentCatIndex >= 0
+      ? sameCategoryProducts[
+          (currentCatIndex - 1 + sameCategoryProducts.length) %
+            sameCategoryProducts.length
+        ]
+      : null;
+
+  const nextCategoryProduct =
+    canSwitchCategoryProduct && currentCatIndex >= 0
+      ? sameCategoryProducts[(currentCatIndex + 1) % sameCategoryProducts.length]
+      : null;
+
+  const similarProducts = useMemo(() => {
+    if (!product) return [];
+    return sameCategoryProducts.filter((p) => p.id !== product.id);
+  }, [sameCategoryProducts, product]);
+
+  const handleSwitchProduct = (target: Product | null) => {
+    if (!target || !onSelectProduct || target.id === product?.id) return;
+    onSelectProduct(target);
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  // Reset gallery, selected color & lazily fetch full gallery + reviews when product opens/changes
   useEffect(() => {
+    setDetailedProduct(product);
     if (!product) return;
     const productColors = getProductColors(product);
     setActiveImgIdx(0);
@@ -145,14 +197,30 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
     setReviewError('');
     setReviewSuccess('');
     setLightboxPhoto(null);
-    setSummary(initialSummary || computeProductRatingSummary([]));
+    setReviews([]);
+    setSummary(
+      reviewSummaries?.[product.id] ||
+        initialSummary ||
+        computeProductRatingSummary([]),
+    );
+
+    if (!initialShowReviewForm) {
+      scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    }
 
     let cancelled = false;
     setLoadingReviews(true);
-    void fetch(`/api/products/${encodeURIComponent(product.id)}/reviews`)
+    void fetch(`/api/products/${encodeURIComponent(product.id)}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (cancelled || !data) return;
+        if (data.product && typeof data.product === 'object') {
+          setDetailedProduct(data.product as Product);
+          const hydratedColors = getProductColors(data.product as Product);
+          if (hydratedColors.length > 0) {
+            setSelectedColor((prev) => prev || hydratedColors[0]);
+          }
+        }
         const list = Array.isArray(data.reviews)
           ? (data.reviews as ProductReview[])
           : [];
@@ -187,12 +255,40 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
     }
   }, [customer?.name]);
 
+  useEffect(() => {
+    if (!product || !canSwitchCategoryProduct || lightboxPhoto) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleSwitchProduct(prevCategoryProduct);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleSwitchProduct(nextCategoryProduct);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    product?.id,
+    canSwitchCategoryProduct,
+    lightboxPhoto,
+    prevCategoryProduct?.id,
+    nextCategoryProduct?.id,
+  ]);
+
   if (!product) return null;
 
-  const images = getProductImages(product);
+  const activeProduct =
+    detailedProduct && detailedProduct.id === product.id
+      ? detailedProduct
+      : product;
+  const images = getProductImages(activeProduct);
   const safeImgIdx = activeImgIdx < images.length ? activeImgIdx : 0;
   const activeImage = images[safeImgIdx];
-  const colors = getProductColors(product);
+  const colors = getProductColors(activeProduct);
 
   const handlePrevImage = () => {
     setActiveImgIdx((prev) => (prev - 1 + images.length) % images.length);
@@ -212,8 +308,32 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
     const delta = endX - touchStartXRef.current;
     touchStartXRef.current = null;
     if (Math.abs(delta) > 40) {
+      e.stopPropagation();
       if (delta < 0) handleNextImage();
       else handlePrevImage();
+    }
+  };
+
+  const handleProductTouchStart = (e: React.TouchEvent) => {
+    const touch = e.touches[0];
+    if (!touch) return;
+    productSwipeStartRef.current = { x: touch.clientX, y: touch.clientY };
+  };
+
+  const handleProductTouchEnd = (e: React.TouchEvent) => {
+    const start = productSwipeStartRef.current;
+    productSwipeStartRef.current = null;
+    if (!start || !canSwitchCategoryProduct) return;
+    const touch = e.changedTouches[0];
+    if (!touch) return;
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      if (dx < 0) {
+        handleSwitchProduct(nextCategoryProduct);
+      } else {
+        handleSwitchProduct(prevCategoryProduct);
+      }
     }
   };
 
@@ -254,8 +374,9 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
     setReviewError('');
     try {
       const compressed = await compressImageFiles(files, remaining, {
-        maxDimension: 900,
-        quality: 0.78,
+        maxDimension: 800,
+        quality: 0.72,
+        maxBytes: 120_000,
       });
       setReviewPhotos((prev) => [...prev, ...compressed].slice(0, 3));
     } catch {
@@ -337,23 +458,80 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
       aria-label={product.title}
     >
       <div className="w-full max-w-3xl max-h-[92vh] bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden">
-        {/* Top Modal Header */}
-        <div className="shrink-0 flex items-center justify-between px-4 sm:px-5 py-3 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400 truncate pr-3">
-            {product.category} · {product.subcategory}
+        {/* Top Modal Header with Category Product Switch Controls */}
+        <div className="shrink-0 flex items-center justify-between gap-2 px-4 sm:px-5 py-2.5 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
+          <div className="min-w-0 flex items-center gap-2 pr-1">
+            <div className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate">
+              {product.category} · {product.subcategory}
+            </div>
+            {canSwitchCategoryProduct && currentCatIndex >= 0 && (
+              <span className="shrink-0 px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-[10px] font-bold text-slate-600 dark:text-slate-300 tabular-nums">
+                {currentCatIndex + 1}/{sameCategoryProducts.length}
+              </span>
+            )}
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close product details"
-            className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
-          >
-            <X className="w-5 h-5" />
-          </button>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {canSwitchCategoryProduct && (
+              <div className="flex items-center gap-1 mr-1">
+                <span className="hidden sm:inline text-[11px] font-medium text-slate-400 mr-1">
+                  Swipe / Browse
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchProduct(prevCategoryProduct)}
+                  aria-label="Previous product in category"
+                  title={
+                    prevCategoryProduct
+                      ? `Previous: ${prevCategoryProduct.title}`
+                      : 'Previous product'
+                  }
+                  className="min-h-[36px] min-w-[36px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center transition-colors active:scale-95"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchProduct(nextCategoryProduct)}
+                  aria-label="Next product in category"
+                  title={
+                    nextCategoryProduct
+                      ? `Next: ${nextCategoryProduct.title}`
+                      : 'Next product'
+                  }
+                  className="min-h-[36px] min-w-[36px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center transition-colors active:scale-95"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close product details"
+              className="min-h-[38px] min-w-[38px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
-        {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
+        {/* Scrollable Content (Swipe left/right to switch products in same category) */}
+        <div
+          ref={scrollContainerRef}
+          onTouchStart={handleProductTouchStart}
+          onTouchEnd={handleProductTouchEnd}
+          className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6"
+        >
+          {canSwitchCategoryProduct && (
+            <div className="sm:hidden -mt-2 flex items-center justify-between text-[11px] font-medium text-slate-400">
+              <span>← Swipe left / right for more in {product.category}</span>
+              <span className="tabular-nums">
+                {currentCatIndex + 1} of {sameCategoryProducts.length}
+              </span>
+            </div>
+          )}
           <div className="grid sm:grid-cols-2 gap-5 items-start">
             {/* Swipeable Multi-Image Gallery + Thumbnails */}
             <div className="space-y-2.5">
@@ -395,7 +573,10 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
               </div>
 
               {images.length > 1 && (
-                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                <div
+                  onTouchStart={(e) => e.stopPropagation()}
+                  className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5"
+                >
                   {images.map((img, idx) => {
                     const active = idx === safeImgIdx;
                     return (
@@ -837,6 +1018,8 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                         <img
                           src={photo}
                           alt={`Review preview ${idx + 1}`}
+                          loading="lazy"
+                          decoding="async"
                           className="w-full h-full object-contain p-0.5"
                         />
                         <button
@@ -957,6 +1140,8 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                             <img
                               src={photo}
                               alt={`Customer review photo ${idx + 1}`}
+                              loading="lazy"
+                              decoding="async"
                               className="w-full h-full object-contain p-0.5"
                             />
                           </button>
@@ -968,6 +1153,48 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
               </div>
             )}
           </section>
+
+          {/* Meesho-Style Similar Products Section (Same Category) */}
+          {similarProducts.length > 0 && (
+            <section
+              aria-label="Similar Products"
+              className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3.5"
+            >
+              <div className="flex items-end justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+                    Similar Products
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    इसी कैटेगरी ({product.category}) के अन्य प्रोडक्ट्स
+                  </p>
+                </div>
+                <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">
+                  {similarProducts.length}{' '}
+                  {similarProducts.length === 1 ? 'item' : 'items'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3.5">
+                {similarProducts.map((sim) => (
+                  <ProductCard
+                    key={sim.id}
+                    product={sim}
+                    isWishlisted={wishlistIds.includes(sim.id)}
+                    inCartQty={cartQuantities[sim.id] || 0}
+                    ratingSummary={reviewSummaries?.[sim.id]}
+                    onToggleWishlist={onToggleWishlist}
+                    onAddToCart={onAddToCart}
+                    onSelect={(chosen) => handleSwitchProduct(chosen)}
+                    onCheckEmi={(chosen) => {
+                      onClose();
+                      onCheckEmi(chosen);
+                    }}
+                  />
+                ))}
+              </div>
+            </section>
+          )}
         </div>
 
         {/* Meesho-Style Sticky Split Bottom Action Bar */}
@@ -1034,6 +1261,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
           <img
             src={lightboxPhoto}
             alt="Customer review photo"
+            decoding="async"
             className="max-w-full max-h-[85vh] object-contain rounded-2xl bg-white"
             onClick={(e) => e.stopPropagation()}
           />

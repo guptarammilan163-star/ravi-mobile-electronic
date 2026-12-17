@@ -23,6 +23,7 @@ import type {
 } from '../types.ts';
 import { CscServicesSection } from './CscServicesSection.tsx';
 import { ProductCard } from './ProductCard.tsx';
+import { ProductSkeletonGrid } from './ProductSkeletonGrid.tsx';
 
 export type CategoryFilter = MainCategory | 'All' | 'CSC Services';
 
@@ -35,6 +36,7 @@ interface CategoryViewProps {
   wishlistIds: string[];
   cartQuantities: Record<string, number>;
   reviewSummaries?: Record<string, ProductRatingSummary>;
+  isLoading?: boolean;
   onToggleWishlist: (productId: string) => void;
   onAddToCart: (product: Product, selectedColor?: string) => void;
   onSelectProduct: (product: Product) => void;
@@ -69,6 +71,7 @@ export const CategoryView: React.FC<CategoryViewProps> = ({
   wishlistIds,
   cartQuantities,
   reviewSummaries,
+  isLoading = false,
   onToggleWishlist,
   onAddToCart,
   onSelectProduct,
@@ -436,7 +439,9 @@ export const CategoryView: React.FC<CategoryViewProps> = ({
             })}
           </div>
 
-          {filteredProducts.length === 0 ? (
+          {isLoading && products.length === 0 ? (
+            <ProductSkeletonGrid count={8} />
+          ) : filteredProducts.length === 0 ? (
             <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-10 text-center space-y-2">
               <p className="font-semibold text-slate-900 dark:text-white">
                 No matching products found

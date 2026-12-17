@@ -8,6 +8,7 @@ import {
   DEFAULT_REPAIR_BANNER_SETTINGS,
   mergeDeliveryPincodeCodes,
   mergeWithDefaultServicePincodes,
+  normalizeFeaturedProductsLimit,
   normalizePincode,
   type CategoryTaxonomy,
   type Customer,
@@ -32,6 +33,7 @@ import {
   type StoreSettingsMetaJson,
 } from './supabase-mappers.ts';
 import { SEED_PRODUCTS } from './seed-products.ts';
+import type { NormalizedBackupRestore } from './backup-utils.ts';
 
 export interface StoreDatabase {
   settings: StoreSettings;
@@ -50,6 +52,7 @@ export interface StoreDatabase {
 
 let supabaseClient: SupabaseClient | null = null;
 let cachedDb: StoreDatabase | null = null;
+let lastSyncedAt = 0;
 let inFlightRefresh: Promise<StoreDatabase> | null = null;
 let customerExtrasMap: Record<string, CustomerExtraMeta> = {};
 let productExtrasMap: Record<string, ProductExtraMeta> = {};
@@ -129,6 +132,9 @@ function buildMetaJson(db: StoreDatabase): StoreSettingsMetaJson {
     deliveryPincodes: mergeDeliveryPincodeCodes(
       db.pincodes,
       db.settings.deliveryPincodes,
+    ),
+    featuredProductsLimit: normalizeFeaturedProductsLimit(
+      db.settings.featuredProductsLimit,
     ),
     defaultPincodesSeeded: true,
     adminPinHash: db.adminPinHash,
@@ -317,6 +323,7 @@ export async function refreshFromSupabase(): Promise<StoreDatabase> {
         await saveSettingsToSupabase(cachedDb);
       }
 
+      lastSyncedAt = Date.now();
       return cachedDb;
     } finally {
       inFlightRefresh = null;
@@ -324,6 +331,18 @@ export async function refreshFromSupabase(): Promise<StoreDatabase> {
   })();
 
   return inFlightRefresh;
+}
+
+export async function getFastStore(maxAgeMs = 15_000): Promise<StoreDatabase> {
+  if (cachedDb) {
+    if (Date.now() - lastSyncedAt > maxAgeMs && !inFlightRefresh) {
+      void refreshFromSupabase().catch((err) => {
+        console.warn('Background Supabase refresh warning:', err);
+      });
+    }
+    return cachedDb;
+  }
+  return refreshFromSupabase();
 }
 
 export async function initSupabaseStore(): Promise<StoreDatabase> {
@@ -339,10 +358,12 @@ export function loadStore(): StoreDatabase {
 
 export function saveStore(db: StoreDatabase): void {
   cachedDb = db;
+  lastSyncedAt = Date.now();
 }
 
 export async function saveSettingsToSupabase(db: StoreDatabase): Promise<void> {
   cachedDb = db;
+  lastSyncedAt = Date.now();
   const sb = getSupabaseServer();
   const rowPayload = {
     id: 1,
@@ -872,4 +893,213 @@ export async function deleteOrderFromSupabase(
 
   db.orders = db.orders.filter((o) => o.id !== id);
   cachedDb = db;
+}
+
+export async function restoreStoreBackupToSupabase(
+  backup: NormalizedBackupRestore,
+): Promise<{
+  db: StoreDatabase;
+  restored: {
+    products: number;
+    orders: number;
+    customers: number;
+    product_reviews: number;
+    service_pincodes: number;
+    settingsRestored: boolean;
+  };
+}> {
+  const sb = getSupabaseServer();
+  const db = await refreshFromSupabase();
+
+  if (backup.hasProducts && backup.products.length > 0) {
+    for (const p of backup.products) {
+      productExtrasMap[p.id] = {
+        attributes: p.attributes,
+        featuredPriority: p.featuredPriority,
+        images: p.images,
+        colors: p.colors,
+      };
+    }
+    const productRows = backup.products.map((p) => ({
+      id: p.id,
+      name: p.title,
+      category: p.category,
+      sub_category: p.subcategory,
+      description: p.description,
+      specs: p.specs,
+      mrp: p.mrp,
+      sale_price: p.price,
+      qr_discount_percent: p.qrDiscountPercent,
+      image_url: p.imageUrl,
+      in_stock: p.inStock,
+      is_featured: Boolean(p.isFeatured),
+      created_at: p.createdAt,
+    }));
+    for (let i = 0; i < productRows.length; i += 10) {
+      const chunk = productRows.slice(i, i + 10);
+      const { error } = await sb
+        .from('products')
+        .upsert(chunk, { onConflict: 'id' });
+      if (error) throw error;
+    }
+  }
+
+  if (backup.hasPincodes && backup.pincodes.length > 0) {
+    const { data: existingPinsData } = await sb
+      .from('service_pincodes')
+      .select('id, pincode');
+    const existingPinByCode = new Map<string, string>();
+    for (const row of (existingPinsData ?? []) as Array<{
+      id?: string;
+      pincode?: string;
+    }>) {
+      if (row.pincode && row.id) {
+        existingPinByCode.set(normalizePincode(row.pincode), row.id);
+      }
+    }
+    const pinRows = backup.pincodes.map((pin) => ({
+      id: existingPinByCode.get(pin.pincode) || pin.id,
+      pincode: pin.pincode,
+      area_name: pin.villageName,
+      district: pin.district,
+      delivery_charge: pin.deliveryCharge,
+      is_active: pin.isActive,
+    }));
+    const { error } = await sb
+      .from('service_pincodes')
+      .upsert(pinRows, { onConflict: 'id' });
+    if (error) throw error;
+  }
+
+  if (backup.hasCustomers && backup.customers.length > 0) {
+    const custRows = backup.customers.map((c) => {
+      const existingExtra = customerExtrasMap[c.id];
+      customerExtrasMap[c.id] = {
+        qrId: c.qrId,
+        points: c.points,
+        totalSavings: c.totalSavings,
+        ...(c.username ? { username: c.username } : {}),
+        ...(c.address ? { address: c.address } : {}),
+        ...(existingExtra?.passwordHash
+          ? { passwordHash: existingExtra.passwordHash }
+          : {}),
+      };
+      return {
+        id: c.id,
+        name: c.name,
+        phone: c.mobile,
+        unique_qr_id: c.qrId,
+        referral_code: c.referralCode,
+        referred_by: c.referredBy ?? null,
+        wallet_balance: c.walletBalance,
+        custom_discount_percent: c.tierPercent,
+        total_visits: c.visitsCount,
+        is_blocked: c.isActive === false,
+        created_at: c.createdAt,
+      };
+    });
+    for (let i = 0; i < custRows.length; i += 25) {
+      const chunk = custRows.slice(i, i + 25);
+      const { error } = await sb
+        .from('customers')
+        .upsert(chunk, { onConflict: 'id' });
+      if (error) throw error;
+    }
+  }
+
+  if (backup.hasOrders && backup.orders.length > 0) {
+    const ordRows = backup.orders.map((o) => ({
+      id: o.id,
+      bill_number: o.orderNumber,
+      customer_name: o.customerName,
+      customer_phone: o.mobile,
+      address: o.address,
+      pincode: o.pincode,
+      items: buildOrderItemsJsonb(o),
+      delivery_charge: o.deliveryCharge,
+      discount_applied: computeOrderDiscountApplied(o),
+      qr_id_used: o.qrCodeUsed ?? null,
+      total_amount: o.totalAmount,
+      status: o.status,
+      created_at: o.createdAt,
+    }));
+    for (let i = 0; i < ordRows.length; i += 25) {
+      const chunk = ordRows.slice(i, i + 25);
+      const { error } = await sb
+        .from('orders')
+        .upsert(chunk, { onConflict: 'id' });
+      if (error) throw error;
+    }
+  }
+
+  if (backup.hasReviews && backup.reviews.length > 0) {
+    const revRows = backup.reviews.map((r) => ({
+      id: r.id,
+      product_id: r.productId,
+      customer_id: r.customerId ?? null,
+      customer_name: r.customerName,
+      customer_mobile: r.customerMobile ?? null,
+      rating: r.rating,
+      comment: r.comment,
+      photos: r.photos ?? [],
+      verified_buyer: Boolean(r.verifiedBuyer),
+      created_at: r.createdAt,
+    }));
+    for (let i = 0; i < revRows.length; i += 25) {
+      const chunk = revRows.slice(i, i + 25);
+      const { error } = await sb
+        .from('product_reviews')
+        .upsert(chunk, { onConflict: 'id' });
+      if (error && !isMissingReviewsTableError(error)) {
+        throw error;
+      }
+    }
+    const existingIds = new Set(db.reviews.map((r) => r.id));
+    const mergedReviews = [...backup.reviews];
+    for (const r of db.reviews) {
+      if (!mergedReviews.some((mr) => mr.id === r.id)) {
+        mergedReviews.push(r);
+      }
+    }
+    if (existingIds.size >= 0) {
+      db.reviews = mergedReviews;
+    }
+  }
+
+  if (backup.hasSettings && backup.settings) {
+    db.settings = {
+      ...db.settings,
+      ...backup.settings,
+    };
+  }
+  if (backup.categoryTaxonomy) {
+    db.categoryTaxonomy = backup.categoryTaxonomy;
+  }
+  if (backup.offlineSales) {
+    db.offlineSales = backup.offlineSales;
+  }
+  if (backup.nextCustomerNumber) {
+    db.nextCustomerNumber = Math.max(
+      db.nextCustomerNumber,
+      backup.nextCustomerNumber,
+    );
+  }
+  if (backup.nextOrderNumber) {
+    db.nextOrderNumber = Math.max(db.nextOrderNumber, backup.nextOrderNumber);
+  }
+
+  await saveSettingsToSupabase(db);
+  const refreshed = await refreshFromSupabase();
+
+  return {
+    db: refreshed,
+    restored: {
+      products: backup.products.length,
+      orders: backup.orders.length,
+      customers: backup.customers.length,
+      product_reviews: backup.reviews.length,
+      service_pincodes: backup.pincodes.length,
+      settingsRestored: backup.hasSettings,
+    },
+  };
 }

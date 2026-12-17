@@ -276,6 +276,8 @@ export const RepairBannerSection: React.FC<RepairBannerSectionProps> = ({
                     <img
                       src={style.imageUrl}
                       alt={`${part.hindiTitle} — ${part.englishTitle}`}
+                      loading="lazy"
+                      decoding="async"
                       referrerPolicy="no-referrer"
                       onError={() =>
                         setFailedImages((prev) => ({

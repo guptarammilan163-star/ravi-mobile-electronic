@@ -17,6 +17,7 @@ interface ProductVisualProps {
   title: string;
   className?: string;
   fit?: 'cover' | 'contain';
+  loading?: 'lazy' | 'eager';
 }
 
 function SvgIllustration({ kind, title }: { kind: string; title: string }) {
@@ -198,6 +199,7 @@ export const ProductVisual: React.FC<ProductVisualProps> = ({
   title,
   className = '',
   fit = 'cover',
+  loading = 'lazy',
 }) => {
   const [failed, setFailed] = useState(false);
 
@@ -224,6 +226,8 @@ export const ProductVisual: React.FC<ProductVisualProps> = ({
       <img
         src={imageUrl}
         alt={title}
+        loading={loading}
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
         className={`w-full h-full transition-transform duration-300 ${

@@ -31,6 +31,12 @@ import { WishlistDrawer } from './components/WishlistDrawer.tsx';
 import type { AppLanguage } from './lib/i18n.ts';
 import { syncPwaAppIcons } from './lib/pwa-icon-sync.ts';
 import { playOrderAlertChime } from './lib/sound.ts';
+import {
+  readOrdersCache,
+  readStorefrontCache,
+  writeOrdersCache,
+  writeStorefrontCache,
+} from './lib/storefront-cache.ts';
 import { getBrowserSupabase } from './lib/supabase-client.ts';
 import { mapOrderRow } from './lib/supabase-mappers.ts';
 import {
@@ -88,19 +94,42 @@ export default function App() {
   const [selectedCategory, setSelectedCategory] =
     useState<CategoryFilter>('All');
 
-  const [settings, setSettings] = useState<StoreSettings>(DEFAULT_SETTINGS);
-  const [categoryTaxonomy, setCategoryTaxonomy] = useState<CategoryTaxonomy[]>(
-    DEFAULT_CATEGORY_TAXONOMY,
+  const initialCacheRef = useRef<ReturnType<typeof readStorefrontCache> | undefined>(
+    undefined,
   );
-  const [products, setProducts] = useState<Product[]>([]);
+  if (initialCacheRef.current === undefined) {
+    initialCacheRef.current = readStorefrontCache();
+  }
+  const cachedStorefront = initialCacheRef.current;
+
+  const [settings, setSettings] = useState<StoreSettings>(
+    () => cachedStorefront?.settings || DEFAULT_SETTINGS,
+  );
+  const [categoryTaxonomy, setCategoryTaxonomy] = useState<CategoryTaxonomy[]>(
+    () =>
+      cachedStorefront?.categoryTaxonomy &&
+      cachedStorefront.categoryTaxonomy.length > 0
+        ? cachedStorefront.categoryTaxonomy
+        : DEFAULT_CATEGORY_TAXONOMY,
+  );
+  const [products, setProducts] = useState<Product[]>(
+    () => cachedStorefront?.products || [],
+  );
+  const [isCatalogLoading, setIsCatalogLoading] = useState<boolean>(
+    () => !(cachedStorefront && cachedStorefront.products.length > 0),
+  );
   const [reviewSummaries, setReviewSummaries] = useState<
     Record<string, ProductRatingSummary>
-  >({});
-  const [pincodes, setPincodes] = useState<ServicePincode[]>(
-    DEFAULT_DELIVERY_PINCODES,
+  >(() => cachedStorefront?.reviewSummaries || {});
+  const [pincodes, setPincodes] = useState<ServicePincode[]>(() =>
+    cachedStorefront?.pincodes && cachedStorefront.pincodes.length > 0
+      ? mergeWithDefaultServicePincodes(
+          cachedStorefront.pincodes,
+          cachedStorefront.deliveryPincodes ??
+            cachedStorefront.settings?.deliveryPincodes,
+        )
+      : DEFAULT_DELIVERY_PINCODES,
   );
-  const [customerOrders, setCustomerOrders] = useState<Order[]>([]);
-  const [adminOrders, setAdminOrders] = useState<Order[]>([]);
 
   const [customer, setCustomer] = useState<Customer | null>(() => {
     try {
@@ -110,6 +139,10 @@ export default function App() {
       return null;
     }
   });
+  const [customerOrders, setCustomerOrders] = useState<Order[]>(() =>
+    readOrdersCache(),
+  );
+  const [adminOrders, setAdminOrders] = useState<Order[]>([]);
 
   const [wishlistIds, setWishlistIds] = useState<string[]>(() => {
     try {
@@ -246,95 +279,143 @@ export default function App() {
   }, [cart]);
 
   const fetchCustomerOrders = useCallback(async (mobile?: string) => {
-    const query = mobile ? `?mobile=${encodeURIComponent(mobile)}` : '';
-    const res = await fetch(`/api/orders${query}`);
-    if (res.ok) {
-      const data = await res.json();
-      setCustomerOrders(data.orders || []);
+    try {
+      const query = mobile ? `?mobile=${encodeURIComponent(mobile)}` : '';
+      const res = await fetch(`/api/orders${query}`);
+      if (res.ok) {
+        const data = await res.json();
+        const nextOrders = (data.orders || []) as Order[];
+        setCustomerOrders(nextOrders);
+        writeOrdersCache(nextOrders, mobile);
+      }
+    } catch {
+      // Ignore transient network errors; cached orders remain visible
     }
   }, []);
 
   const fetchCatalogAndData = useCallback(async () => {
-    const [settingsRes, prodRes, pinRes] = await Promise.all([
-      fetch('/api/settings'),
-      fetch('/api/products'),
-      fetch('/api/pincodes'),
-    ]);
-    if (settingsRes.ok) {
-      const sData = await settingsRes.json();
-      if (sData.settings) setSettings(sData.settings);
-      if (Array.isArray(sData.categoryTaxonomy)) {
-        setCategoryTaxonomy(sData.categoryTaxonomy);
-      }
-    }
-    if (prodRes.ok) {
-      const prodData = await prodRes.json();
-      setProducts(prodData.products || []);
-      if (prodData.reviewSummaries && typeof prodData.reviewSummaries === 'object') {
-        setReviewSummaries(
-          prodData.reviewSummaries as Record<string, ProductRatingSummary>,
+    try {
+      const requests: Promise<Response>[] = [fetch('/api/storefront')];
+      if (adminToken) {
+        requests.push(fetch('/api/products'));
+        requests.push(
+          fetch('/api/admin/orders', {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          }),
         );
       }
-    }
-    if (pinRes.ok) {
-      const pinData = await pinRes.json();
-      setPincodes(
-        mergeWithDefaultServicePincodes(
-          pinData.pincodes || [],
-          pinData.deliveryPincodes,
-        ),
-      );
-    }
-    if (adminToken) {
-      const ordRes = await fetch('/api/admin/orders', {
-        headers: { Authorization: `Bearer ${adminToken}` },
-      });
-      if (ordRes.ok) {
+
+      const [storeRes, fullProdRes, ordRes] = await Promise.all(requests);
+
+      let nextSettings: StoreSettings | null = null;
+      let nextTaxonomy: CategoryTaxonomy[] | null = null;
+      let nextProducts: Product[] | null = null;
+      let nextSummaries: Record<string, ProductRatingSummary> | null = null;
+      let nextPincodes: ServicePincode[] | null = null;
+      let nextDeliveryPincodes: StoreSettings['deliveryPincodes'];
+
+      if (storeRes?.ok) {
+        const sfData = await storeRes.json();
+        if (sfData.settings) {
+          nextSettings = sfData.settings as StoreSettings;
+          setSettings(nextSettings);
+        }
+        if (Array.isArray(sfData.categoryTaxonomy)) {
+          nextTaxonomy = sfData.categoryTaxonomy as CategoryTaxonomy[];
+          setCategoryTaxonomy(nextTaxonomy);
+        }
+        if (Array.isArray(sfData.products)) {
+          nextProducts = sfData.products as Product[];
+          setProducts(nextProducts);
+        }
+        if (sfData.reviewSummaries && typeof sfData.reviewSummaries === 'object') {
+          nextSummaries = sfData.reviewSummaries as Record<
+            string,
+            ProductRatingSummary
+          >;
+          setReviewSummaries(nextSummaries);
+        }
+        if (Array.isArray(sfData.pincodes) || Array.isArray(sfData.deliveryPincodes)) {
+          nextDeliveryPincodes = sfData.deliveryPincodes;
+          nextPincodes = mergeWithDefaultServicePincodes(
+            sfData.pincodes || [],
+            sfData.deliveryPincodes,
+          );
+          setPincodes(nextPincodes);
+        }
+      }
+
+      // Admin receives full multi-photo product objects so Edit Product shows all 5 photos
+      if (fullProdRes?.ok) {
+        const fullData = await fullProdRes.json();
+        if (Array.isArray(fullData.products)) {
+          nextProducts = fullData.products as Product[];
+          setProducts(nextProducts);
+        }
+      }
+
+      if (ordRes?.ok) {
         const ordData = await ordRes.json();
         setAdminOrders(ordData.orders || []);
       }
+
+      if (nextSettings && nextProducts) {
+        writeStorefrontCache({
+          settings: nextSettings,
+          categoryTaxonomy: nextTaxonomy || DEFAULT_CATEGORY_TAXONOMY,
+          products: nextProducts,
+          reviewSummaries: nextSummaries || {},
+          pincodes: nextPincodes || DEFAULT_DELIVERY_PINCODES,
+          deliveryPincodes: nextDeliveryPincodes,
+        });
+      }
+    } finally {
+      setIsCatalogLoading(false);
     }
   }, [adminToken]);
 
-  useEffect(() => {
-    void fetchCatalogAndData();
-  }, [fetchCatalogAndData]);
-
-  // Refresh saved customer card live from Supabase on initial load
+  // Run initial storefront bootstrap, customer card sync & orders in parallel
   useEffect(() => {
     const identifier = customer?.mobile || customer?.qrId;
-    if (!identifier) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const res = await fetch(
-          `/api/customers/by-qr/${encodeURIComponent(identifier)}`,
-        );
-        if (cancelled) return;
-        if (res.ok) {
-          const data = await res.json();
-          if (data.customer) setCustomer(data.customer as Customer);
-        } else if (res.status === 404) {
-          setCustomer(null);
-        }
-      } catch {
-        // Ignore transient network errors
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // Only run when identity key changes
+    const customerSyncPromise = identifier
+      ? fetch(`/api/customers/by-qr/${encodeURIComponent(identifier)}`)
+          .then(async (res) => {
+            if (res.ok) {
+              const data = await res.json();
+              if (data.customer) setCustomer(data.customer as Customer);
+            } else if (res.status === 404) {
+              setCustomer(null);
+            }
+          })
+          .catch(() => {})
+      : Promise.resolve();
+
+    void Promise.all([
+      fetchCatalogAndData(),
+      fetchCustomerOrders(customer?.mobile),
+      customerSyncPromise,
+    ]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [customer?.id]);
+  }, [fetchCatalogAndData, customer?.id, customer?.mobile, fetchCustomerOrders]);
 
   useEffect(() => {
-    if (customer?.mobile) {
-      void fetchCustomerOrders(customer.mobile);
-    } else {
-      void fetchCustomerOrders();
-    }
-  }, [customer?.mobile, fetchCustomerOrders]);
+    if (isCatalogLoading || products.length === 0) return;
+    writeStorefrontCache({
+      settings,
+      categoryTaxonomy,
+      products,
+      reviewSummaries,
+      pincodes,
+      deliveryPincodes: settings.deliveryPincodes,
+    });
+  }, [
+    isCatalogLoading,
+    settings,
+    categoryTaxonomy,
+    products,
+    reviewSummaries,
+    pincodes,
+  ]);
 
   // Real-time Server-Sent Events
   useEffect(() => {
@@ -715,9 +796,11 @@ export default function App() {
             language={language}
             heroBannerUrl={settings.heroBannerUrl}
             repairBanner={settings.repairBanner}
+            featuredProductsLimit={settings.featuredProductsLimit}
             wishlistIds={wishlistIds}
             cartQuantities={cartQuantities}
             reviewSummaries={reviewSummaries}
+            isLoading={isCatalogLoading}
             onToggleWishlist={handleToggleWishlist}
             onAddToCart={handleAddToCart}
             onSelectProduct={(prod) => {
@@ -741,6 +824,7 @@ export default function App() {
             wishlistIds={wishlistIds}
             cartQuantities={cartQuantities}
             reviewSummaries={reviewSummaries}
+            isLoading={isCatalogLoading}
             onToggleWishlist={handleToggleWishlist}
             onAddToCart={handleAddToCart}
             onSelectProduct={(prod) => {
@@ -808,11 +892,15 @@ export default function App() {
 
       <ProductDetailModal
         product={selectedProduct}
+        allProducts={products}
         pincodes={pincodes}
         deliveryPincodes={settings.deliveryPincodes}
         isWishlisted={
           selectedProduct ? wishlistIds.includes(selectedProduct.id) : false
         }
+        wishlistIds={wishlistIds}
+        cartQuantities={cartQuantities}
+        reviewSummaries={reviewSummaries}
         customer={customer}
         initialSummary={
           selectedProduct ? reviewSummaries[selectedProduct.id] : undefined
@@ -830,6 +918,10 @@ export default function App() {
           } catch {
             // Ignore history errors
           }
+        }}
+        onSelectProduct={(nextProd) => {
+          setOpenReviewOnDetail(false);
+          setSelectedProduct(nextProd);
         }}
         onToggleWishlist={handleToggleWishlist}
         onAddToCart={handleAddToCart}

@@ -11,6 +11,7 @@ import {
   deletePincodeFromSupabase,
   deleteProductFromSupabase,
   getCustomerPasswordHash,
+  getFastStore,
   hashPin,
   initSupabaseStore,
   insertOrderToSupabase,
@@ -19,6 +20,7 @@ import {
   insertProductToSupabase,
   loadStore,
   refreshFromSupabase,
+  restoreStoreBackupToSupabase,
   saveSettingsToSupabase,
   updateOrderInSupabase,
   updatePincodeInSupabase,
@@ -26,6 +28,10 @@ import {
   upsertCustomerInSupabase,
   verifyPinHash,
 } from './src/lib/store-db.ts';
+import {
+  buildBackupSnapshot,
+  validateAndNormalizeBackupPayload,
+} from './src/lib/backup-utils.ts';
 import {
   DEFAULT_CATEGORY_TAXONOMY,
   DEFAULT_ESTIMATED_DELIVERY_TIME,
@@ -35,7 +41,9 @@ import {
   findServiceablePincode,
   formatDeliveryAvailableMessage,
   getLoyaltyTierInfo,
+  normalizeFeaturedProductsLimit,
   normalizePincode,
+  toLightweightProduct,
   type Customer,
   type LoyaltyTierConfig,
   type MainCategory,
@@ -506,6 +514,7 @@ async function startServer() {
     },
   );
 
+  app.use('/api/admin/restore', express.json({ limit: '25mb' }));
   app.use(express.json({ limit: '12mb' }));
 
   // Real-time SSE stream
@@ -530,10 +539,36 @@ async function startServer() {
   // --- Store Settings & Taxonomy ---
   app.get('/api/settings', async (_req, res) => {
     try {
-      const db = await refreshFromSupabase();
+      const db = await getFastStore();
+      res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
       res.json({
         settings: db.settings,
         categoryTaxonomy: db.categoryTaxonomy,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // --- Single-Call Fast Storefront Bootstrap (Lightweight Products + Settings + Pincodes + Rating Summaries) ---
+  app.get('/api/storefront', async (_req, res) => {
+    try {
+      const db = await getFastStore();
+      const reviewSummaries: Record<string, ProductRatingSummary> = {};
+      for (const p of db.products) {
+        const prodReviews = db.reviews.filter((r) => r.productId === p.id);
+        if (prodReviews.length > 0) {
+          reviewSummaries[p.id] = computeProductRatingSummary(prodReviews);
+        }
+      }
+      res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+      res.json({
+        settings: db.settings,
+        categoryTaxonomy: db.categoryTaxonomy,
+        products: db.products.map(toLightweightProduct),
+        reviewSummaries,
+        pincodes: db.pincodes,
+        deliveryPincodes: db.settings.deliveryPincodes ?? [],
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -544,7 +579,7 @@ async function startServer() {
     const sizeParam = String(req.query.size || '512');
     let logoUrl = '';
     try {
-      const db = await refreshFromSupabase();
+      const db = await getFastStore();
       logoUrl = (db.settings.logoUrl || '').trim();
     } catch {
       logoUrl = '';
@@ -584,7 +619,7 @@ async function startServer() {
   app.get('/api/manifest.json', async (_req, res) => {
     let logoUrl = '';
     try {
-      const db = await refreshFromSupabase();
+      const db = await getFastStore();
       logoUrl = (db.settings.logoUrl || '').trim();
     } catch {
       logoUrl = '';
@@ -665,9 +700,10 @@ async function startServer() {
   });
 
   // --- Public Catalog & Store Data ---
-  app.get('/api/products', async (_req, res) => {
+  app.get('/api/products', async (req, res) => {
     try {
-      const db = await refreshFromSupabase();
+      const light = req.query.light === '1' || req.query.light === 'true';
+      const db = await getFastStore();
       const reviewSummaries: Record<string, ProductRatingSummary> = {};
       for (const p of db.products) {
         const prodReviews = db.reviews.filter((r) => r.productId === p.id);
@@ -675,7 +711,70 @@ async function startServer() {
           reviewSummaries[p.id] = computeProductRatingSummary(prodReviews);
         }
       }
-      res.json({ products: db.products, reviewSummaries });
+      res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
+      res.json({
+        products: light ? db.products.map(toLightweightProduct) : db.products,
+        reviewSummaries,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/products/:id/image', async (req, res) => {
+    try {
+      const productId = decodeURIComponent(req.params.id || '').trim();
+      const db = await getFastStore();
+      const product = db.products.find((p) => p.id === productId);
+      if (!product) {
+        res.status(404).end();
+        return;
+      }
+      const img = (product.images?.[0] || product.imageUrl || '').trim();
+      const dataMatch =
+        /^data:(image\/(?:png|jpeg|jpg|webp|svg\+xml));base64,([A-Za-z0-9+/=\s]+)$/i.exec(
+          img,
+        );
+      if (dataMatch) {
+        const rawMime = dataMatch[1].toLowerCase();
+        const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+        const buf = Buffer.from(dataMatch[2].replace(/\s+/g, ''), 'base64');
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+        res.status(200).send(buf);
+        return;
+      }
+      if (img.startsWith('/uploads/') || img.startsWith('https://') || img.startsWith('http://')) {
+        res.redirect(302, img);
+        return;
+      }
+      res.status(404).end();
+    } catch {
+      res.status(500).end();
+    }
+  });
+
+  app.get('/api/products/:id', async (req, res) => {
+    try {
+      const productId = decodeURIComponent(req.params.id || '').trim();
+      const db = await getFastStore();
+      const product = db.products.find((p) => p.id === productId);
+      if (!product) {
+        res.status(404).json({ error: 'Product not found.' });
+        return;
+      }
+      const productReviews = db.reviews
+        .filter((r) => r.productId === productId)
+        .sort(
+          (a, b) =>
+            new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+        );
+      res.setHeader('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
+      res.json({
+        product,
+        reviews: productReviews,
+        summary: computeProductRatingSummary(productReviews),
+      });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
@@ -684,7 +783,7 @@ async function startServer() {
   app.get('/api/products/:id/reviews', async (req, res) => {
     try {
       const productId = decodeURIComponent(req.params.id || '').trim();
-      const db = await refreshFromSupabase();
+      const db = await getFastStore();
       const productReviews = db.reviews
         .filter((r) => r.productId === productId)
         .sort(
@@ -788,7 +887,8 @@ async function startServer() {
 
   app.get('/api/pincodes', async (_req, res) => {
     try {
-      const db = await refreshFromSupabase();
+      const db = await getFastStore();
+      res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
       res.json({
         pincodes: db.pincodes,
         deliveryPincodes: db.settings.deliveryPincodes ?? [],
@@ -800,7 +900,7 @@ async function startServer() {
 
   app.get('/api/pincodes/check', async (req, res) => {
     const raw = normalizePincode(req.query.pincode);
-    const db = await refreshFromSupabase();
+    const db = await getFastStore();
     const matched = findServiceablePincode(
       raw,
       db.pincodes,
@@ -1800,6 +1900,11 @@ Guidelines:
         db.settings.referralRewardFriend = Math.max(
           0,
           Math.round(Number(req.body.referralRewardFriend) || 0),
+        );
+      }
+      if (req.body?.featuredProductsLimit !== undefined) {
+        db.settings.featuredProductsLimit = normalizeFeaturedProductsLimit(
+          req.body.featuredProductsLimit,
         );
       }
       if (Array.isArray(req.body?.loyaltyTiers)) {
@@ -3070,6 +3175,55 @@ Return JSON:
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // --- Admin 1-Click Full Store Backup & Emergency Restore ---
+  app.get('/api/admin/backup', requireAdminAuth, async (_req, res) => {
+    try {
+      const db = await refreshFromSupabase();
+      const snapshot = buildBackupSnapshot({
+        settings: db.settings,
+        categoryTaxonomy: db.categoryTaxonomy,
+        products: db.products,
+        pincodes: db.pincodes,
+        customers: db.customers,
+        orders: db.orders,
+        reviews: db.reviews,
+        offlineSales: db.offlineSales,
+        nextCustomerNumber: db.nextCustomerNumber,
+        nextOrderNumber: db.nextOrderNumber,
+      });
+      const dateStr = new Date().toISOString().slice(0, 10);
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="ravi-mobile-backup-${dateStr}.json"`,
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/admin/restore', requireAdminAuth, async (req, res) => {
+    try {
+      const normalized = validateAndNormalizeBackupPayload(req.body);
+      const { db, restored } = await restoreStoreBackupToSupabase(normalized);
+      broadcastEvent('settings:updated', db.settings);
+      broadcastEvent('store:restored', restored);
+      res.json({
+        ok: true,
+        restored,
+        settings: db.settings,
+        categoryTaxonomy: db.categoryTaxonomy,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Failed to restore store backup.';
+      const status =
+        /invalid|backup|json/i.test(message) ? 400 : 500;
+      res.status(status).json({ error: message });
     }
   });
 

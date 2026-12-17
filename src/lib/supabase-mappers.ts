@@ -4,6 +4,7 @@ import {
   DEFAULT_LOYALTY_TIERS,
   DEFAULT_REPAIR_BANNER_SETTINGS,
   DEFAULT_REPAIR_PARTS,
+  normalizeFeaturedProductsLimit,
   normalizePincode,
   parseDeliveryPincodeEntries,
   type CategoryTaxonomy,
@@ -61,6 +62,7 @@ export interface StoreSettingsMetaJson {
   loyaltyTiers?: LoyaltyTierConfig[];
   categoryTaxonomy?: CategoryTaxonomy[];
   deliveryPincodes?: Array<string | ServicePincodeRule>;
+  featuredProductsLimit?: number;
   defaultPincodesSeeded?: boolean;
   adminPinHash?: string | null;
   adminLockout?: AdminLockoutMeta;
@@ -159,6 +161,9 @@ export function mapSettingsRow(row: Record<string, unknown> | null | undefined):
         : DEFAULT_LOYALTY_TIERS.map((t) => ({ ...t })),
     repairBanner,
     deliveryPincodes: mergedDeliveryPincodes,
+    featuredProductsLimit: normalizeFeaturedProductsLimit(
+      meta.featuredProductsLimit,
+    ),
   };
 
   return { settings, meta };

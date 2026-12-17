@@ -133,6 +133,17 @@ export interface StoreSettings {
   loyaltyTiers?: LoyaltyTierConfig[];
   repairBanner?: RepairBannerSettings;
   deliveryPincodes?: Array<string | ServicePincodeRule>;
+  featuredProductsLimit?: number;
+}
+
+export const DEFAULT_FEATURED_PRODUCTS_LIMIT = 12;
+
+export function normalizeFeaturedProductsLimit(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 1) {
+    return DEFAULT_FEATURED_PRODUCTS_LIMIT;
+  }
+  return Math.min(500, Math.max(1, Math.round(num)));
 }
 
 export interface Product {
@@ -197,6 +208,19 @@ export function getProductImages(
     result.push('svg:generic');
   }
   return result.slice(0, 5);
+}
+
+export function toLightweightProduct(product: Product): Product {
+  const rawCover = getProductImages(product)[0];
+  const cover =
+    rawCover.startsWith('data:image/') && rawCover.length > 180_000
+      ? `/api/products/${encodeURIComponent(product.id)}/image`
+      : rawCover;
+  const { images: _droppedImages, ...rest } = product;
+  return {
+    ...rest,
+    imageUrl: cover,
+  };
 }
 
 export function getProductColors(
@@ -329,6 +353,7 @@ export const DEFAULT_SETTINGS: StoreSettings = {
   offerTickerEnabled: true,
   logoUrl: '',
   deliveryPincodes: DEFAULT_DELIVERY_PINCODE_RULES.map((r) => ({ ...r })),
+  featuredProductsLimit: DEFAULT_FEATURED_PRODUCTS_LIMIT,
 };
 
 export function normalizePincode(value: unknown): string {

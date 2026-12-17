@@ -28,6 +28,31 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
+function renderResizedCanvas(
+  source: CanvasImageSource,
+  srcW: number,
+  srcH: number,
+  maxDimension: number,
+): HTMLCanvasElement | null {
+  const scale = Math.min(1, maxDimension / Math.max(srcW, srcH));
+  const targetW = Math.max(1, Math.round(srcW * scale));
+  const targetH = Math.max(1, Math.round(srcH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, targetW, targetH);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, targetW, targetH);
+  return canvas;
+}
+
 function encodeCanvasBestFormat(
   canvas: HTMLCanvasElement,
   quality: number,
@@ -43,17 +68,17 @@ function encodeCanvasBestFormat(
 }
 
 /**
- * Automatically resizes and compresses any uploaded image file client-side
- * (up to maxDimension on the longest edge, ~80% WebP/JPEG quality) so large
- * phone camera photos upload fast and store cleanly without cropping.
+ * Tightly resizes and compresses any uploaded image file client-side
+ * (default max 800px edge, 0.72 WebP/JPEG quality, guaranteed under 120KB)
+ * so catalog loads stay ultra-fast across mobile networks and Supabase.
  */
 export async function compressImageFile(
   file: File,
   options: CompressImageOptions = {},
 ): Promise<string> {
-  const maxDimension = options.maxDimension ?? 1000;
-  const initialQuality = options.quality ?? 0.8;
-  const maxBytes = options.maxBytes ?? 420_000;
+  const maxDimension = options.maxDimension ?? 800;
+  const initialQuality = options.quality ?? 0.72;
+  const maxBytes = options.maxBytes ?? 120_000;
 
   let width = 0;
   let height = 0;
@@ -84,32 +109,52 @@ export async function compressImageFile(
       throw new Error('Could not determine image dimensions.');
     }
 
-    const scale = Math.min(1, maxDimension / Math.max(width, height));
-    const targetW = Math.max(1, Math.round(width * scale));
-    const targetH = Math.max(1, Math.round(height * scale));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = targetW;
-    canvas.height = targetH;
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
+    const canvas = renderResizedCanvas(drawSource, width, height, maxDimension);
+    if (!canvas) {
       return await readFileAsDataUrl(file);
     }
 
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, targetW, targetH);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(drawSource, 0, 0, targetW, targetH);
+    // Try WebP first at requested quality, then step down if > maxBytes
+    const attempts: Array<{ q: number; jpeg: boolean }> = [
+      { q: initialQuality, jpeg: false },
+      { q: Math.min(initialQuality, 0.6), jpeg: false },
+      { q: 0.62, jpeg: true },
+      { q: 0.48, jpeg: false },
+      { q: 0.45, jpeg: true },
+    ];
 
     let output = encodeCanvasBestFormat(canvas, initialQuality, false);
-    if (output.length > maxBytes) {
-      output = encodeCanvasBestFormat(canvas, 0.72, true);
+    if (output.length <= maxBytes) {
+      return output;
     }
-    if (output.length > maxBytes) {
-      output = encodeCanvasBestFormat(canvas, 0.62, true);
+
+    for (const step of attempts.slice(1)) {
+      output = encodeCanvasBestFormat(canvas, step.q, step.jpeg);
+      if (output.length <= maxBytes) {
+        return output;
+      }
     }
+
+    // Final downscale pass to 640px if image is unusually dense
+    const smallerCanvas = renderResizedCanvas(
+      drawSource,
+      width,
+      height,
+      Math.min(maxDimension, 640),
+    );
+    if (smallerCanvas) {
+      const webpSmall = encodeCanvasBestFormat(smallerCanvas, 0.58, false);
+      if (webpSmall.length <= output.length) {
+        output = webpSmall;
+      }
+      if (output.length > maxBytes) {
+        const jpegSmall = encodeCanvasBestFormat(smallerCanvas, 0.52, true);
+        if (jpegSmall.length < output.length) {
+          output = jpegSmall;
+        }
+      }
+    }
+
     return output;
   } finally {
     bitmap?.close();

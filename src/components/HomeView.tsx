@@ -14,19 +14,21 @@ import {
   Watch,
 } from 'lucide-react';
 import { getTranslations, type AppLanguage } from '../lib/i18n.ts';
-import type {
-  Customer,
-  MainCategory,
-  Product,
-  ProductRatingSummary,
-  RepairBannerSettings,
-  ServicePincode,
-  ServicePincodeRule,
+import {
+  normalizeFeaturedProductsLimit,
+  type Customer,
+  type MainCategory,
+  type Product,
+  type ProductRatingSummary,
+  type RepairBannerSettings,
+  type ServicePincode,
+  type ServicePincodeRule,
 } from '../types.ts';
 import type { CategoryFilter } from './CategoryView.tsx';
 import { CscServicesSection } from './CscServicesSection.tsx';
 import { DeliveryPincodeChecker } from './DeliveryPincodeChecker.tsx';
 import { ProductCard } from './ProductCard.tsx';
+import { ProductSkeletonGrid } from './ProductSkeletonGrid.tsx';
 import { RepairBannerSection } from './RepairBannerSection.tsx';
 
 interface HomeViewProps {
@@ -37,9 +39,11 @@ interface HomeViewProps {
   language?: AppLanguage;
   heroBannerUrl?: string;
   repairBanner?: RepairBannerSettings;
+  featuredProductsLimit?: number;
   wishlistIds: string[];
   cartQuantities: Record<string, number>;
   reviewSummaries?: Record<string, ProductRatingSummary>;
+  isLoading?: boolean;
   onToggleWishlist: (productId: string) => void;
   onAddToCart: (product: Product, selectedColor?: string) => void;
   onSelectProduct: (product: Product) => void;
@@ -90,9 +94,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
   language = 'en',
   heroBannerUrl,
   repairBanner,
+  featuredProductsLimit,
   wishlistIds,
   cartQuantities,
   reviewSummaries,
+  isLoading = false,
   onToggleWishlist,
   onAddToCart,
   onSelectProduct,
@@ -102,6 +108,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenFinanceModal,
 }) => {
   const t = getTranslations(language);
+  const displayLimit = normalizeFeaturedProductsLimit(featuredProductsLimit);
   const featured = useMemo(() => {
     const sorted = [...products].sort((a, b) => {
       const aFeat = a.isFeatured ? 0 : 1;
@@ -109,8 +116,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
       if (aFeat !== bFeat) return aFeat - bFeat;
       return (a.featuredPriority ?? 99) - (b.featuredPriority ?? 99);
     });
-    return sorted.slice(0, 6);
-  }, [products]);
+    return sorted.slice(0, displayLimit);
+  }, [products, displayLimit]);
 
   return (
     <div className="max-w-7xl mx-auto px-2.5 sm:px-6 pt-2.5 sm:pt-4 pb-24 space-y-4 sm:space-y-7">
@@ -169,6 +176,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 '/src/assets/images/hero_electronics_store_1797186275158.jpg'
               }
               alt="रवि मोबाइल एण्ड इलेक्ट्रॉनिक flagship smartphones, earbuds, power bank, watch, and solar lamp"
+              decoding="async"
+              fetchPriority="high"
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover absolute inset-0"
             />
@@ -265,21 +274,25 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4">
-          {featured.map((product) => (
-            <ProductCard
-              key={product.id}
-              product={product}
-              isWishlisted={wishlistIds.includes(product.id)}
-              inCartQty={cartQuantities[product.id] || 0}
-              ratingSummary={reviewSummaries?.[product.id]}
-              onToggleWishlist={onToggleWishlist}
-              onAddToCart={onAddToCart}
-              onSelect={onSelectProduct}
-              onCheckEmi={(p) => onOpenFinanceModal(p)}
-            />
-          ))}
-        </div>
+        {isLoading && featured.length === 0 ? (
+          <ProductSkeletonGrid count={Math.min(12, displayLimit)} />
+        ) : (
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5 sm:gap-4">
+            {featured.map((product) => (
+              <ProductCard
+                key={product.id}
+                product={product}
+                isWishlisted={wishlistIds.includes(product.id)}
+                inCartQty={cartQuantities[product.id] || 0}
+                ratingSummary={reviewSummaries?.[product.id]}
+                onToggleWishlist={onToggleWishlist}
+                onAddToCart={onAddToCart}
+                onSelect={onSelectProduct}
+                onCheckEmi={(p) => onOpenFinanceModal(p)}
+              />
+            ))}
+          </div>
+        )}
       </section>
 
       {/* Vibrant Mobile Repairing Services Banner */}
