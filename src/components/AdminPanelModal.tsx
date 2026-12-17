@@ -153,6 +153,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [backupMsg, setBackupMsg] = useState('');
   const [backupError, setBackupError] = useState('');
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
+  const [pastedBackupOpen, setPastedBackupOpen] = useState(false);
+  const [pastedBackupJson, setPastedBackupJson] = useState('');
   const [featuredLimitInput, setFeaturedLimitInput] = useState(
     String(
       settings.featuredProductsLimit ?? DEFAULT_FEATURED_PRODUCTS_LIMIT,
@@ -1432,27 +1434,32 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     }
   };
 
-  const handleRestoreFileChange = async (
-    e: React.ChangeEvent<HTMLInputElement>,
+  const triggerRestoreFromText = (
+    rawText: string,
+    sourceLabel: string,
+    onSuccessClear?: () => void,
   ) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
     setBackupMsg('');
     setBackupError('');
 
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      setBackupError('Please select a backup file or paste backup JSON text first.');
+      return;
+    }
+
     let parsed: Record<string, unknown>;
     try {
-      const text = await file.text();
-      const raw = JSON.parse(text);
+      const raw = JSON.parse(trimmed);
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        setBackupError('Invalid JSON backup file: expected a store backup object.');
+        setBackupError('Invalid JSON backup: expected a store backup object.');
         return;
       }
       parsed = raw as Record<string, unknown>;
     } catch {
-      setBackupError('Could not read file. Please upload a valid .json backup file.');
+      setBackupError(
+        'Could not parse JSON. Please check that the entire .json backup text was copied or selected cleanly.',
+      );
       return;
     }
 
@@ -1472,18 +1479,24 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       parsed.store_settings || parsed.settings || parsed.banners,
     );
 
-    if (pCount === 0 && oCount === 0 && cCount === 0 && rCount === 0 && !hasSettingsInFile) {
+    if (
+      pCount === 0 &&
+      oCount === 0 &&
+      cCount === 0 &&
+      rCount === 0 &&
+      !hasSettingsInFile
+    ) {
       setBackupError(
-        'This JSON file does not appear to contain any Ravi Mobile & Electronic store data.',
+        'This JSON does not appear to contain any Ravi Mobile & Electronic store data.',
       );
       return;
     }
 
     setConfirmDialog({
       heading: 'Restore Store from Backup?',
-      title: `${file.name} (${pCount} Products, ${oCount} Orders, ${cCount} Cards, ${rCount} Reviews)`,
+      title: `${sourceLabel} (${pCount} Products, ${oCount} Orders, ${cCount} Cards, ${rCount} Reviews)`,
       detail:
-        'Warning: Matching products, orders, customer QR cards, reviews, delivery PINs, banners, and store settings in Supabase will be restored/updated from this file. Consider downloading a fresh backup first.',
+        'Warning: Matching products, orders, customer QR cards, reviews, delivery PINs, banners, and store settings in Supabase will be restored/updated from this backup. Consider downloading a fresh backup first.',
       confirmLabel: 'Yes, Restore Backup',
       busyLabel: 'Restoring...',
       tone: 'warning',
@@ -1513,10 +1526,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
             void fetchAnalytics(analyticsRange, adminToken);
             void fetchCustomers(cardSearch, adminToken);
           }
+          onSuccessClear?.();
 
           const r = data.restored || {};
           setBackupMsg(
-            `Store restored cleanly from ${file.name}! (${r.products ?? 0} Products, ${r.orders ?? 0} Orders, ${r.customers ?? 0} Cards/Customers, ${r.product_reviews ?? 0} Reviews${r.settingsRestored ? ', Settings & Banners' : ''}).`,
+            `Store restored cleanly from ${sourceLabel}! (${r.products ?? 0} Products, ${r.orders ?? 0} Orders, ${r.customers ?? 0} Cards/Customers, ${r.product_reviews ?? 0} Reviews${r.settingsRestored ? ', Settings & Banners' : ''}).`,
           );
         } catch {
           setBackupError('Network error while restoring backup.');
@@ -1524,6 +1538,30 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           setRestoreLoading(false);
         }
       },
+    });
+  };
+
+  const handleRestoreFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      triggerRestoreFromText(text, file.name);
+    } catch {
+      setBackupError(
+        'Could not read the selected file. Try using the "Or Paste Backup JSON Text" option below.',
+      );
+    }
+  };
+
+  const handleRestorePastedJson = () => {
+    triggerRestoreFromText(pastedBackupJson, 'Pasted Backup JSON', () => {
+      setPastedBackupJson('');
+      setPastedBackupOpen(false);
     });
   };
 
@@ -2173,10 +2211,68 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       <input
                         ref={restoreInputRef}
                         type="file"
-                        accept=".json,application/json"
+                        accept=".json,.txt,application/json,text/plain,*/*"
                         onChange={(e) => void handleRestoreFileChange(e)}
                         className="hidden"
                       />
+                    </div>
+
+                    {/* Collapsible Fallback: Paste Backup JSON Text */}
+                    <div className="pt-1 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                      <button
+                        type="button"
+                        onClick={() => setPastedBackupOpen((prev) => !prev)}
+                        aria-expanded={pastedBackupOpen}
+                        className="text-xs font-bold text-blue-700 dark:text-blue-400 hover:underline inline-flex items-center gap-1.5"
+                      >
+                        <FileText className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {pastedBackupOpen
+                            ? 'Hide Paste Backup JSON Text'
+                            : 'Or Paste Backup JSON Text (Mobile Fallback)'}
+                        </span>
+                      </button>
+
+                      {pastedBackupOpen && (
+                        <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            If your phone browser restricts choosing <code className="font-mono">.json</code> files, open the backup file in any text/viewer app, copy all text, paste it below, and tap <strong>Restore Now</strong>.
+                          </p>
+                          <textarea
+                            rows={5}
+                            value={pastedBackupJson}
+                            onChange={(e) => setPastedBackupJson(e.target.value)}
+                            placeholder='Paste full backup JSON text starting with { "backupVersion": 1, ... }'
+                            className="w-full p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
+                          />
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              disabled={
+                                restoreLoading ||
+                                backupLoading ||
+                                !pastedBackupJson.trim()
+                              }
+                              onClick={handleRestorePastedJson}
+                              className="min-h-[38px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>
+                                {restoreLoading ? 'Restoring...' : 'Restore Now'}
+                              </span>
+                            </button>
+                            {pastedBackupJson && (
+                              <button
+                                type="button"
+                                onClick={() => setPastedBackupJson('')}
+                                className="h-9 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300"
+                              >
+                                Clear Text
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {backupMsg && (
